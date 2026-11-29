@@ -563,8 +563,14 @@ def delete_bt_trade(strategy_id: int, index: int):
     import json as _js
     from core.models.database import Database
     db = Database.get_instance()
-    row = db.fetch_one("SELECT last_backtest, strategy FROM strategies WHERE id=?",
-                       [int(strategy_id)])
+    try:
+        # NOTE: strategies table has `name`, NOT `strategy`. Selecting the
+        # old non-existent column raised OperationalError -> HTTP 500 on
+        # EVERY BT-row delete in Trade History.
+        row = db.fetch_one("SELECT last_backtest FROM strategies WHERE id=?",
+                           [int(strategy_id)])
+    except Exception as _e:
+        return {"error": f"Strategy read failed: {str(_e)[:160]}"}
     if not row:
         return {"error": "Strategy not found"}
     raw = row.get("last_backtest")
@@ -591,9 +597,12 @@ def delete_bt_trade(strategy_id: int, index: int):
         m["win_rate"] = round(wins / len(tl) * 100, 2) if tl else 0.0
     except Exception:
         pass
-    payload = _js.dumps(res, default=str)
-    db.execute("UPDATE strategies SET last_backtest=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-               [payload, int(strategy_id)])
+    try:
+        payload = _js.dumps(res, default=str)
+        db.execute("UPDATE strategies SET last_backtest=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                   [payload, int(strategy_id)])
+    except Exception as _e:
+        return {"error": f"Saved result update failed: {str(_e)[:160]}"}
     # Same saved result in the history archive — warna fallback se row wapas aa jaye.
     try:
         db.execute("UPDATE strategy_results SET result_json=? WHERE id="
