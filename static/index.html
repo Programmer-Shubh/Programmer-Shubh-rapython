@@ -1410,6 +1410,20 @@
     async function closeTrade(id,price){if(!confirm('Close #'+id+'?'))return;await P('/api/trades/close',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({trade_id:id,exit_price:price,date:new Date().toISOString().split('T')[0]})});_lastOpenTrdHTML=null;loadDash();loadTrades();try{loadDashHistory();}catch(e){}}
     async function editTradeSLTP(id,sl,tp){const nsl=prompt('Stop Loss (₹) - default 1500:',sl||1500);if(nsl===null||nsl==='')return;const ntp=prompt('Target (₹) - default 3000:',tp||3000);if(ntp===null||ntp==='')return;const r=await P('/api/trades/update-sltp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({trade_id:id,stop_loss:parseFloat(nsl),target:parseFloat(ntp)})});if(r.error)alert('Error: '+r.error);else{alert('Trade #'+id+' SL ₹'+nsl+' / TP ₹'+ntp+' saved — auto-monitor har 5 min me check karega');loadDashPositions();}}
     async function deleteTrade(id){if(!confirm('Delete trade #'+id+'? This cannot be undone.'))return;const r=await P('/api/trades/'+id,{method:'DELETE'});_lastOpenTrdHTML=null;if(!r.error){loadTrades();try{loadDashPositions();}catch(e){}try{loadDashHistory();}catch(e){}}else alert('Error: '+r.error);}
+    async function deleteBtTrade(id){
+        // BT rows are synthetic: id = -(1000000 + strategy_id*10000 + index).
+        const n=Math.abs(parseInt(id)||0)-1000000;
+        const sid=Math.floor(n/10000), idx=n%10000;
+        if(!confirm('Is saved backtest trade ko Trade History se delete karein?'))return;
+        try{
+            const r=await P('/api/trades/bt/'+sid+'/'+idx,{method:'DELETE'});
+            if(r.error){alert('Error: '+r.error);return;}
+            _lastOpenTrdHTML=null;
+            loadTrades();
+            try{loadDashHistory();}catch(e){}
+            try{loadStrats();}catch(e){}
+        }catch(e){alert('Delete error: '+e.message);}
+    }
     async function purgeSymbol(){
         try{
             const sym=prompt('Kaunsa symbol poori tarah saaf karna hai? (e.g. MIDCPNIFTY)','MIDCPNIFTY');
@@ -1552,7 +1566,7 @@ let _lastOpenTrdHTML = null;
                     const _summ=t.bt_summary||_bs.bt_badge||'';
                     const dsBadge=_ds?`<span class="badge bg-info" title="${(_summ||'Latest saved backtest').replace(/"/g,'&quot;')}">${_ds}</span>`:'<small class="text-muted">?</small>';
                     const ed=t.entry_date||t.date||'-', ex=t.exit_date||'-';
-                    h+=`<tr><td>${ed}</td><td class="text-muted small">${t.entry_time||'-'}</td><td>${ex}</td><td class="text-muted small">${t.exit_time||'-'}</td><td>${t.symbol}</td><td>${typeBadge||B(t.option_type,t.option_type==='CE'?'ce':'pe')}</td><td>${t.strike}</td><td>${t.expiry_date||'-'}</td><td>?${Number(t.entry||0).toFixed(2)}</td><td>?${Number(t.exit||0).toFixed(2)}</td><td>${B(status,sbg==='badge-buy'?'buy':'sell')}</td><td class="${C(t.pnl)}">${t.pnl_formatted||F(t.pnl||0)}</td><td>${badge}</td><td>${dsBadge}</td><td>${t.is_bt?'<small class="text-muted">Saved BT</small>':'<button class="btn btn-sm btn-danger" onclick="deleteTrade('+t.id+')">Delete</button>'}</td></tr>`;
+                    h+=`<tr><td>${ed}</td><td class="text-muted small">${t.entry_time||'-'}</td><td>${ex}</td><td class="text-muted small">${t.exit_time||'-'}</td><td>${t.symbol}</td><td>${typeBadge||B(t.option_type,t.option_type==='CE'?'ce':'pe')}</td><td>${t.strike}</td><td>${t.expiry_date||'-'}</td><td>?${Number(t.entry||0).toFixed(2)}</td><td>?${Number(t.exit||0).toFixed(2)}</td><td>${B(status,sbg==='badge-buy'?'buy':'sell')}</td><td class="${C(t.pnl)}">${t.pnl_formatted||F(t.pnl||0)}</td><td>${badge}</td><td>${dsBadge}</td><td>${t.is_bt?'<button class="btn btn-sm btn-danger" onclick="deleteBtTrade('+t.id+')" title="Is saved backtest trade ko history se hatao">Delete</button>':'<button class="btn btn-sm btn-danger" onclick="deleteTrade('+t.id+')">Delete</button>'}</td></tr>`;
                 });
                 h+='</table>';document.getElementById('closed-trd').innerHTML=h;
             }else{if(!document.getElementById('closed-trd').innerHTML.includes('<table>')){document.getElementById('closed-trd').innerHTML='<div class="text-center p-4"><i class="bi bi-journal-text" style="font-size:24px;color:#adb5bd"></i><p class="text-muted small mt-2 mb-0">No trade history yet</p><small class="text-muted">Completed trades will be listed here</small></div>';}}

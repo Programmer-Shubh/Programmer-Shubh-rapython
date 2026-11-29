@@ -550,6 +550,61 @@ def delete_trade(trade_id: int):
     return {"status": "deleted", "trade_id": trade_id}
 
 
+@router.delete("/bt/{strategy_id}/{index}")
+def delete_bt_trade(strategy_id: int, index: int):
+    """Delete ONE saved-backtest trade from Trade History.
+
+    BT rows in /api/trades/history are synthetic rows derived from the saved
+    result (`last_backtest` / strategy_results), with id = -(1000000 +
+    strategy_id*10000 + trade_index). A real paper_trades DELETE can't touch
+    them. Remove that row from the SAVED trade_list and recompute the simple
+    counts so the pill/summary never shows a deleted trade.
+    """
+    import json as _js
+    from core.models.database import Database
+    db = Database.get_instance()
+    row = db.fetch_one("SELECT last_backtest, strategy FROM strategies WHERE id=?",
+                       [int(strategy_id)])
+    if not row:
+        return {"error": "Strategy not found"}
+    raw = row.get("last_backtest")
+    try:
+        res = _js.loads(raw) if isinstance(raw, str) else (raw or {})
+    except Exception:
+        return {"error": "Saved backtest unreadable"}
+    if not isinstance(res, dict):
+        return {"error": "Saved backtest unreadable"}
+    tl = list(res.get("trade_list") or [])
+    if index < 0 or index >= len(tl):
+        return {"error": f"BT trade #{index} not found"}
+    tl.pop(index)
+    res["trade_list"] = tl
+    # Keep headline metrics honest after removing the row.
+    try:
+        m = res.setdefault("metrics", {})
+        wins = sum(1 for t in tl if float((t or {}).get("pnl") or 0) > 0)
+        net = round(sum(float((t or {}).get("pnl") or 0) for t in tl), 2)
+        m["total_trades"] = len(tl)
+        m["winning_trades"] = wins
+        m["losing_trades"] = len(tl) - wins
+        m["net_pnl"] = net
+        m["win_rate"] = round(wins / len(tl) * 100, 2) if tl else 0.0
+    except Exception:
+        pass
+    payload = _js.dumps(res, default=str)
+    db.execute("UPDATE strategies SET last_backtest=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+               [payload, int(strategy_id)])
+    # Same saved result in the history archive — warna fallback se row wapas aa jaye.
+    try:
+        db.execute("UPDATE strategy_results SET result_json=? WHERE id="
+                   "(SELECT MAX(id) FROM strategy_results WHERE strategy_id=?)",
+                   [payload, int(strategy_id)])
+    except Exception:
+        pass
+    return {"status": "deleted", "strategy_id": int(strategy_id), "index": index,
+            "remaining": len(tl)}
+
+
 @router.post("/mode")
 def set_trade_mode(req: TradeModeRequest):
     """Manual paper/live flip. LIVE tag par strict guard: ye tag SIRF us
