@@ -425,6 +425,28 @@ def _bt_summary(row) -> dict:
                 pass
         if not isinstance(_m, dict) or "total_trades" not in _m:
             return {}
+        # Data-integrity fix: kuch saved results me top-level metrics 0 ho jate
+        # hain (trade_list delete/edit ke baad) par per_symbol/equity_curve me
+        # asli trades rehte hain. Card par "0 trades • PF 10.07" galat dikhta
+        # tha — yahan se asli numbers recover karo.
+        if int(_m.get("total_trades") or 0) == 0 and isinstance(_r, dict):
+            try:
+                _ps = _r.get("per_symbol") or {}
+                _tt = _wt = 0; _np = 0.0
+                for _pv in (_ps.values() if isinstance(_ps, dict) else []):
+                    if isinstance(_pv, dict):
+                        _tt += int(_pv.get("total_trades") or 0)
+                        _wt += int(_pv.get("winning_trades") or 0)
+                        _np += float(_pv.get("net_pnl") or 0)
+                if _tt > 0:
+                    _m = dict(_m)
+                    _m["total_trades"] = _tt
+                    _m["winning_trades"] = _wt
+                    _m["losing_trades"] = max(0, _tt - _wt)
+                    _m["net_pnl"] = round(_np, 2)
+                    _m["win_rate"] = round(_wt / _tt * 100, 2)
+            except Exception:
+                pass
         _pf = _m.get("profit_factor")
         try:
             _pf = None if _pf is None or str(_pf).lower() in ("inf", "infinity", "none") else round(float(_pf), 2)

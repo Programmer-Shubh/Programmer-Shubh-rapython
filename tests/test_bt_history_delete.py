@@ -62,3 +62,21 @@ def test_delete_bt_trade_http_200():
         assert r.json().get("status") == "deleted", r.text
     finally:
         db.execute("DELETE FROM strategies WHERE id=?", [int(tid)])
+
+
+def test_bt_summary_recovers_zeroed_metrics_from_per_symbol():
+    """Saved result me top-level metrics 0 ho jate hain (trade_list delete ke
+    baad) par per_symbol me asli trades rehte hain — card par '0 trades •
+    PF 10.07' galat dikhta tha. Summary ko asli numbers dikhane chahiye."""
+    from routes.strategies import _bt_summary
+    row = {"id": 99998,
+           "last_backtest": json.dumps({
+               "metrics": {"total_trades": 0, "win_rate": 0, "net_pnl": 0,
+                           "profit_factor": 10.07},
+               "per_symbol": {"NIFTY": {"total_trades": 9, "winning_trades": 8,
+                                        "net_pnl": 14066.34}},
+           })}
+    out = _bt_summary(row)
+    assert out["trades"] == 9, out
+    assert out["win_rate"] == 88.89, out
+    assert out["net_pnl"] == 14066.34, out

@@ -327,6 +327,90 @@ def run_monitor(key: str = ""):
         return {"error": str(e)[:200]}
 
 
+@router.get("/deleted-trades")
+def list_deleted_trades(days: int = 7):
+    """Delete-log se hataye gaye trades ki list (restore ke liye). Har DELETE
+    ka snapshot data/logs/trade_deletes_YYYYMMDD.jsonl me hota hai."""
+    import os as _os, json as _js, datetime as _dt, glob as _glob
+    _base = _os.path.join(_os.path.dirname(__file__), "..", "data", "logs")
+    _out = []
+    try:
+        _today = _dt.date.today()
+        for _d in range(max(0, int(days))):
+            _day = (_today - _dt.timedelta(days=_d)).strftime("%Y%m%d")
+            _p = _os.path.join(_base, f"trade_deletes_{_day}.jsonl")
+            if not _os.path.exists(_p):
+                continue
+            with open(_p, "r", encoding="utf-8") as _f:
+                for _ln in _f:
+                    try:
+                        _row = _js.loads(_ln)
+                        _tr = _row.get("trade") or {}
+                        if _tr.get("id"):
+                            _out.append({"ts": _row.get("ts"), "where": _row.get("where"), **_tr})
+                    except Exception:
+                        pass
+    except Exception as e:
+        return {"error": str(e)[:150]}
+    return {"deleted": _out, "count": len(_out)}
+
+
+@router.post("/restore-deleted")
+def restore_deleted_trades(trade_ids: list = []):
+    """Delete-log se specific trades ko paper_trades me wapas insert karo.
+    Body: {"trade_ids":[426,427,...]}. Idempotent — jo pehle se ho usse skip."""
+    import os as _os, json as _js, datetime as _dt
+    from core.models.database import Database
+    db = Database.get_instance()
+    _base = _os.path.join(_os.path.dirname(__file__), "..", "data", "logs")
+    _wanted = {int(x) for x in (trade_ids or []) if str(x).isdigit()}
+    if not _wanted:
+        return {"error": "trade_ids list khaali hai"}
+    _snapshots = {}
+    try:
+        _today = _dt.date.today()
+        for _d in range(30):
+            _day = (_today - _dt.timedelta(days=_d)).strftime("%Y%m%d")
+            _p = _os.path.join(_base, f"trade_deletes_{_day}.jsonl")
+            if not _os.path.exists(_p):
+                continue
+            with open(_p, "r", encoding="utf-8") as _f:
+                for _ln in _f:
+                    try:
+                        _row = _js.loads(_ln)
+                        _tr = _row.get("trade") or {}
+                        if int(_tr.get("id") or 0) in _wanted:
+                            _snapshots[int(_tr["id"])] = _tr
+                    except Exception:
+                        pass
+    except Exception as e:
+        return {"error": str(e)[:150]}
+    _restored, _skipped, _missing = [], [], []
+    for _tid in sorted(_wanted):
+        _tr = _snapshots.get(_tid)
+        if not _tr:
+            _missing.append(_tid); continue
+        try:
+            if db.fetch_one("SELECT id FROM paper_trades WHERE id=?", [_tid]):
+                _skipped.append(_tid); continue
+            db.execute(
+                "INSERT INTO paper_trades (id,user_id,strategy_id,symbol,option_type,strike_price,"
+                "expiry_date,transaction_type,quantity,lot_size,entry_price,exit_price,entry_date,"
+                "exit_date,pnl,status,trade_mode,exit_status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                [_tid, 1, _tr.get("strategy_id"), _tr.get("symbol"), _tr.get("option_type"),
+                 float(_tr.get("strike_price") or 0), _tr.get("expiry_date") or "",
+                 _tr.get("transaction_type") or "BUY", int(_tr.get("quantity") or 1),
+                 int(_tr.get("lot_size") or 50), float(_tr.get("entry_price") or 0),
+                 float(_tr.get("exit_price")) if _tr.get("exit_price") not in (None, "") else None,
+                 _tr.get("entry_date") or "", _tr.get("exit_date") or "",
+                 float(_tr.get("pnl") or 0), _tr.get("status") or "closed",
+                 _tr.get("trade_mode") or "paper", _tr.get("exit_status") or "restored"])
+            _restored.append(_tid)
+        except Exception as e:
+            _skipped.append(f"{_tid}:{str(e)[:60]}")
+    return {"restored": _restored, "skipped": _skipped, "missing_snapshot": _missing}
+
+
 @router.post("/heartbeat")
 def heartbeat(key: str = ""):
     """One wake-up call that does EVERYTHING (browser band ho tab bhi):

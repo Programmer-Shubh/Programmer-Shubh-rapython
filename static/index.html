@@ -362,7 +362,7 @@
                 <div class="card-body p-0"><div id="dash-pos"></div></div>
             </div>
             <div class="card">
-                <div class="card-header">Recent Trades</div>
+                <div class="card-header d-flex justify-content-between align-items-center"><span>Recent Trades</span><button class="btn btn-sm btn-outline-secondary py-0 px-2" style="font-size:11px" onclick="restoreDeletedUI(this)" title="Galati se delete hue trades delete-log se wapas lao"><i class="bi bi-arrow-counterclockwise"></i> Restore Deleted</button></div>
                 <div class="card-body p-0"><div id="dash-hist"></div></div>
             </div>
         </div>
@@ -817,7 +817,15 @@
             return await _do();
         }
     };
-    let P=async (u,o)=>{const r=await fetch(u,o);const t=await r.text();if(!r.ok){const e=new Error('HTTP '+r.status+' '+(t||'').slice(0,200));e.status=r.status;throw e;}try{return JSON.parse(t)}catch(e){throw new Error(t.slice(0,400))}};
+    // POST/DELETE bhi A() jaisa retry-backoff dete hain — Render free-tier
+    // edge 429/5xx deta hai (delete par "HTTP 429" yahi se aata tha).
+    let P=async (u,o)=>{
+        const _do=async()=>{const r=await fetch(u,o);const t=await r.text();if(!r.ok){const e=new Error('HTTP '+r.status+' '+(t||'').slice(0,200));e.status=r.status;throw e;}try{return JSON.parse(t)}catch(e){throw new Error(t.slice(0,400))}};
+        try{return await _do();}
+        catch(e){const st=e.status||0;const transient=!st||st===408||st===409||st===429||st>=500;if(!transient)throw e;
+            await new Promise(res=>setTimeout(res,800+Math.random()*700));
+            try{return await _do();}catch(e2){await new Promise(res=>setTimeout(res,1600+Math.random()*900));return await _do();}}
+    };
 
     // Global fetch with retry & fallback for Connecting... states
     const _origA = async (u, o) => {
@@ -1409,7 +1417,10 @@
         if(_ch.length){let h=summHtml+'<table><tr><th>Entry Date</th><th>Entry Time</th><th>Signal Time</th><th>Exit Date</th><th>Exit Time</th><th>Strategy</th><th>Symbol</th><th>Type</th><th>Strike</th><th>Expiry</th><th>Entry</th><th>Exit</th><th>SL Amt</th><th>TP Amt</th><th>OTM</th><th>P&L</th><th>Exit Reason</th><th>Action</th></tr>';_ch.forEach(t=>{const ed=t.entry_date||t.date, ex=t.exit_date||'-';const typeBadge=t.transaction_type? B(t.transaction_type+' '+t.option_type, t.transaction_type==='BUY'?'buy':'sell') : B(t.option_type,t.option_type==='CE'?'ce':'pe');const strat=t.strategy_name||'—';const slAmt=t.stop_loss||0;const tpAmt=t.target||0;const exitReason=t.exit_reason||t.status||'—';const sigTime=t.signal_time||'—';h+=`<tr><td>${ed}</td><td class="text-muted small">${t.entry_time||'-'}</td><td class="text-muted small">${sigTime}</td><td>${ex}</td><td class="text-muted small">${t.exit_time||'-'}</td><td class="text-muted small">${strat}</td><td>${t.symbol}</td><td>${typeBadge}</td><td>${t.strike}</td><td>${t.expiry_date||'-'}</td><td>₹${t.entry.toFixed(2)}</td><td>₹${t.exit.toFixed(2)}</td><td class="text-muted small">${t.sl_unit==='pct'?slAmt+'%':(t.sl_unit==='pt'?slAmt+' pts':'₹'+slAmt)}</td><td class="text-muted small">${t.tp_unit==='pct'?tpAmt+'%':(t.tp_unit==='pt'?tpAmt+' pts':'₹'+tpAmt)}</td><td>${otmBadge(t.otm_pct)}</td><td class="${C(t.pnl)}">${t.pnl_formatted}</td><td class="text-muted small" title="${exitReason}">${exitReason}</td><td><button class="btn btn-sm btn-danger" onclick="deleteTrade(${t.id})">Delete</button></td></tr>`;});h+='</table>'+(_hidH>0?'<div class="small text-danger mt-1">⚠ '+_hidH+' trade(s) hidden — OTM % cap ('+otmVal()+'%) se bahar</div>':'');document.getElementById('dash-hist').innerHTML=h;_setTTLCache('dashHistCache',h)}else{document.getElementById('dash-hist').innerHTML=(summHtml||'')+'<div class="text-center p-4"><i class="bi bi-journal-text" style="font-size:24px;color:#adb5bd"></i><p class="text-muted small mt-2 mb-0">No trade history yet'+(((_hidH||0)>0)?' ('+_hidH+' hidden — OTM cap)':'')+'</p><small class="text-muted">Completed trades will be listed here</small></div>';};}catch(e){}}
     async function closeTrade(id,price){if(!confirm('Close #'+id+'?'))return;await P('/api/trades/close',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({trade_id:id,exit_price:price,date:new Date().toISOString().split('T')[0]})});_lastOpenTrdHTML=null;loadDash();loadTrades();try{loadDashHistory();}catch(e){}}
     async function editTradeSLTP(id,sl,tp){const nsl=prompt('Stop Loss (₹) - default 1500:',sl||1500);if(nsl===null||nsl==='')return;const ntp=prompt('Target (₹) - default 3000:',tp||3000);if(ntp===null||ntp==='')return;const r=await P('/api/trades/update-sltp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({trade_id:id,stop_loss:parseFloat(nsl),target:parseFloat(ntp)})});if(r.error)alert('Error: '+r.error);else{alert('Trade #'+id+' SL ₹'+nsl+' / TP ₹'+ntp+' saved — auto-monitor har 5 min me check karega');loadDashPositions();}}
-    async function deleteTrade(id){if(!confirm('Delete trade #'+id+'? This cannot be undone.'))return;const r=await P('/api/trades/'+id,{method:'DELETE'});_lastOpenTrdHTML=null;if(!r.error){loadTrades();try{loadDashPositions();}catch(e){}try{loadDashHistory();}catch(e){}}else alert('Error: '+r.error);}
+    // Delete ke baad saari TTL caches clear karo — warna delete kiya hua trade
+    // cache se wapas aa jata hai ("delete karne ke baad dubara dikha raha").
+    function _clearTradeCaches(){try{['dashHistCache','dashPosCache','dashCache','dashHistCacheV2','tradeHistCache'].forEach(k=>localStorage.removeItem(k));}catch(e){}try{_lastOpenTrdHTML=null;}catch(e){}}
+    async function deleteTrade(id){if(!confirm('Delete trade #'+id+'? This cannot be undone.'))return;let r;try{r=await P('/api/trades/'+id,{method:'DELETE'});}catch(e){alert('Delete error: '+e.message);return;}if(!r.error){_clearTradeCaches();loadTrades();try{loadDashPositions();}catch(e){}try{loadDashHistory();}catch(e){}}else alert('Error: '+r.error);}
     async function deleteBtTrade(id){
         // BT rows are synthetic: id = -(1000000 + strategy_id*10000 + index).
         const n=Math.abs(parseInt(id)||0)-1000000;
@@ -1418,11 +1429,27 @@
         try{
             const r=await P('/api/trades/bt/'+sid+'/'+idx,{method:'DELETE'});
             if(r.error){alert('Error: '+r.error);return;}
-            _lastOpenTrdHTML=null;
+            _clearTradeCaches();
             loadTrades();
             try{loadDashHistory();}catch(e){}
             try{loadStrats();}catch(e){}
         }catch(e){alert('Delete error: '+e.message);}
+    }
+    async function restoreDeletedUI(btn){
+        try{
+            const d=await A('/api/trades/deleted-trades?days=7');
+            const items=(d.deleted||[]);
+            if(!items.length){alert('Koi deleted trade nahi mila (delete log khaali hai).');return;}
+            const labels=items.slice(-25).map(t=>'#'+t.id+' '+(t.symbol||'')+' '+(t.entry_date||'')+' ₹'+(t.pnl||0)).join('\n');
+            if(!confirm('Galati se delete hue trades wapas laane ke liye confirm karo:\n\n'+labels))return;
+            const ids=[...new Set(items.map(t=>parseInt(t.id)).filter(x=>x>0))];
+            const r=await P('/api/trades/restore-deleted',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({trade_ids:ids})});
+            alert('Restore: '+(r.restored||[]).length+' trades wapas aaye'+(r.missing_snapshot&&r.missing_snapshot.length?('\nSnap nahi mile: '+r.missing_snapshot.join(',')):''));
+            _clearTradeCaches();
+            try{loadDashHistory();}catch(e){}
+            try{loadTrades();}catch(e){}
+            try{loadDash();}catch(e){}
+        }catch(e){alert('Restore error: '+e.message);}
     }
     async function purgeSymbol(){
         try{
@@ -3882,7 +3909,14 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
                     try{const ls=await A('/api/lot-size/'+sym);const q=parseInt(ls.lot_size)||0;syms[sym].forEach(id=>{document.querySelectorAll('.sl-qty-hint[data-sid="'+id+'"]').forEach(el=>{const _n=parseInt(el.dataset.lots)||1;el.textContent=q?('Qty: '+(_n*q)+' ('+_n+' lots x '+q+')'):'Qty: —';});});}catch(e){}
                 });
             }catch(e){}
-        }catch(e){ ['dash-robot-saved','tc-robot-saved'].forEach(id=>{const el=document.getElementById(id);if(el)el.innerHTML='<p class="text-danger p-2 small">Failed to load: '+e.message+'</p>';}); console.error(e); }
+        }catch(e){
+            // API fail (429/5xx) par purana cache dikhao — "Failed to load"
+            // message har 5 min me dikna band. Cache bhi na ho to hi error.
+            let _cached=null;try{_cached=localStorage.getItem('robotSavedCache');}catch(_){}
+            ['dash-robot-saved','tc-robot-saved'].forEach(id=>{const el=document.getElementById(id);if(el)el.innerHTML=_cached?_cached:'<p class="text-muted p-2 small">Saved strategies abhi load nahi ho paaye (server busy). Kuch der baad Refresh dabao.</p>';});
+            try{loadApWorker();}catch(_){}
+            console.error(e);
+        }
     }
     async function stratEditSltp(id){
         try{
