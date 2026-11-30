@@ -3487,24 +3487,32 @@ let _lastOpenTrdHTML = null;
         try{runBacktest({direct:window._posBT});}catch(e){alert('Full results load nahi hue: '+e.message);}
     }
     async function savePosStrategy(){
-        // Single-leg bhi save ho sakta hai (posReq fallback)
-        if(!window._posBT){alert('Pehle Run Backtest karo, phir Save karo.');return;}
+        // EDIT mode: saved strategy ka purana backtest result already DB me hai —
+        // dobara Run Backtest karne ki zaroorat nahi. Bas config update karo.
+        let _savedBT=null;
+        if(window._editingStratId&&!window._posBT){
+            try{const _sv=await A('/api/strategies/'+window._editingStratId+'/saved-result');
+                if(_sv&&!_sv.error&&(_sv.metrics||_sv.trade_list||_sv.result))_savedBT=(_sv.result||_sv);
+            }catch(e){}
+        }
+        if(!window._posBT&&!_savedBT){alert('Pehle Run Backtest karo, phir Save karo.');return;}
+        const _btToSave=window._posBT||_savedBT;
         try{
             const req=posReq();
             const typed=(document.getElementById('eb-strategy-name')?.value||'').trim();
             const auto=req.symbol+'_'+posLegs.map(posLegLabel).join('_').replace(/[^A-Za-z0-9]+/g,'-')+'_EasyMultiLeg';
             const nm=typed||auto;
-            try{if(window._posBT)window._posBT.strategy_name=nm;}catch(e){}
+            try{if(_btToSave)_btToSave.strategy_name=nm;}catch(e){}
             const body={id:window._editingStratId||0,name:nm,symbol:req.symbol,
                 start_date:req.start_date,end_date:req.end_date,
                 timeframe:(document.getElementById('eb-tf')?.value||'5m'),
                 description:'Multi-Leg Easy Builder — '+posLegs.map(posLegLabel).join(' + ')+' · Entry Window '+posEntryWindow().start+'–'+posEntryWindow().end+' IST',
                 indicators:req.indicators,entry_conditions:[],exit_conditions:[],legs:req.legs,
-                advanced_options:req.advanced,risk_management:req.risk,status:'active',last_backtest:window._posBT};
+                advanced_options:req.advanced,risk_management:req.risk,status:'active',last_backtest:_btToSave};
             const btn=document.getElementById('builder-save-btn');
             if(btn){btn.disabled=true;btn.textContent='Saving...';}
             const r=await P('/api/strategies/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-            if(r.id){alert('✅ Multi-leg strategy saved! ID: '+r.id+'\n\nTrading Center me card dikhega.');try{await loadStrats();}catch(e){}try{await loadRobotSaved();}catch(e){}}
+            if(r.id){const _wasEdit=!!window._editingStratId;window._editingStratId=null;alert('✅ '+( _wasEdit?'Strategy updated':'Multi-leg strategy saved')+'! ID: '+r.id+'\n\nTrading Center me card dikhega.');try{await loadStrats();}catch(e){}try{await loadRobotSaved();}catch(e){}}
             else alert('Error saving strategy'+(r.error?': '+JSON.stringify(r.error):''));
         }catch(err){alert('Save error: '+err.message);}
         finally{const btn=document.getElementById('builder-save-btn');if(btn){btn.disabled=false;btn.innerHTML='<i class="bi bi-save"></i> Save Strategy';}}
@@ -3565,7 +3573,56 @@ let _lastOpenTrdHTML = null;
         const w=document.createElement('div');w.innerHTML=h;document.body.appendChild(w.firstChild);
     }catch(e){alert('Error: '+e.message);}}
     async function atFromStrat(id,status){const newStatus=status==='active'?'paused':'active';if(newStatus==='paused'&&!confirm('Paper OFF? Is strategy ka paper trading ruk jayega (live alag se chalta rahega, open position chalta rahega).'))return;try{const s=await A('/api/strategies/'+id);if(s&&!s.error){const keep={id:s.id,name:s.name,symbol:s.symbol,start_date:s.start_date,end_date:s.end_date,timeframe:s.timeframe,description:s.description,indicators:s.indicators,entry_conditions:s.entry_conditions,exit_conditions:s.exit_conditions,legs:s.legs,advanced_options:s.advanced_options,risk_management:s.risk_management,status:newStatus};await P('/api/strategies/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(keep)});}else{await P('/api/strategies/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,status:newStatus})});}}catch(e){}await loadStrats();loadTrades();}
-    async function editStrat(id){try{const s=await A('/api/strategies/'+id);if(s.error){alert(s.error);return;}window._editingStratId=parseInt(id);go('strategy',document.querySelectorAll('.nav button')[3]);try{_loadStratToForm(s);}catch(e){alert('Form load error: '+e.message);}try{document.getElementById('r-name').value=s.name||'';}catch(e){}window._directBT=null;}catch(e){alert('Error: '+e.message);}}
+    // Saved strategy ko EASY BUILDER (eb-*) me load karo — yahi ek hi builder
+    // hai jo user ko dikhta hai. Purana _loadStratToForm(chhupa hua r-* form)
+    // ab kaam nahi karta; isliye edit par user ko default NIFTY dikhta tha.
+    async function posLoadStrategy(s){
+        try{
+            const set=(id,v)=>{const el=document.getElementById(id);if(el&&v!=null&&v!=='')el.value=v;};
+            let ao={}, rm={};
+            try{ao=(typeof s.advanced_options==='string')?JSON.parse(s.advanced_options||'{}'):(s.advanced_options||{});}catch(e){ao={};}
+            try{rm=(typeof s.risk_management==='string')?JSON.parse(s.risk_management||'{}'):(s.risk_management||{});}catch(e){rm={};}
+            const sym=s.symbol||'NIFTY';
+            // Symbol dropdown + checkbox (dropdown hi active symbol — baaki uncheck)
+            set('eb-symbol',sym);
+            document.querySelectorAll('.eb-sym').forEach(cb=>{cb.checked=(cb.value===sym);});
+            try{posOnSymbolChange();}catch(e){}
+            set('eb-tf',ao.timeframe||s.timeframe||'5m');
+            set('eb-mode',ao.trade_mode||'intraday');
+            set('eb-start',(s.start_date||'').slice(0,10));
+            set('eb-end',(s.end_date||'').slice(0,10));
+            // SL/TP: pt unit hi easy builder ka default hai
+            const sl=(rm.sl_unit==='pt'||!rm.sl_unit)?rm.daily_stop_loss:rm.daily_stop_loss_pct;
+            const tp=(rm.tp_unit==='pt'||!rm.tp_unit)?rm.daily_take_profit:rm.daily_take_profit_pct;
+            if(sl!=null)set('eb-sl',sl);
+            if(tp!=null)set('eb-tp',tp);
+            set('eb-direction',ao.direction||'both');
+            // Entry window (IST)
+            const ew=ao.entry_window||{};
+            set('eb-entry-start',ew.start||ao.entry_time||'09:15');
+            set('eb-entry-end',ew.end||ao.exit_time||'15:15');
+            // Indicators (eb-ind checkboxes)
+            const savedIds=new Set((Array.isArray(s.indicators)?s.indicators:[]).map(iv=>iv.id||iv));
+            document.querySelectorAll('.eb-ind').forEach(cb=>{cb.checked=savedIds.has(cb.value);});
+            // Legs — saved config se (template nahi, warna strike distance galat)
+            try{
+                let legs=Array.isArray(s.legs)?s.legs:JSON.parse(s.legs||'[]');
+                posLegs=(legs||[]).map(l=>({option_type:l.option_type||'CE',transaction:l.transaction||'buy',
+                    lots:l.lots||1,strike_selection:l.strike_selection||'atm',otm_distance:l.otm_distance||0,
+                    expiry:l.expiry||'weekly',trigger_on:l.trigger_on||''}));
+                posTemplate='';
+                try{const sel=document.getElementById('pos-template');if(sel)sel.value='';}catch(e){}
+            }catch(e){posLegs=[];}
+            set('eb-strategy-name',s.name||'');
+            // Purana result hata do — doosre symbol/leg ka result na dikhe
+            try{posClearResultsUI();}catch(e){}
+            try{posRenderLegs();}catch(e){}
+            try{posHighlightEntryWindow();}catch(e){}
+            try{ebUpdateSummary();}catch(e){}
+            try{posUpdatePayoff();}catch(e){}
+        }catch(e){try{console.log('[posLoadStrategy]',e);}catch(_){}}
+    }
+    async function editStrat(id){try{const s=await A('/api/strategies/'+id);if(s.error){alert(s.error);return;}window._editingStratId=parseInt(id);go('strategy',document.querySelector('.nav button[onclick*="strategy"]')||document.querySelectorAll('.nav button')[3]);setTimeout(()=>{try{posLoadStrategy(s);}catch(e){alert('Form load error: '+e.message);}},60);window._directBT=null;}catch(e){alert('Error: '+e.message);}}
     async function delStrat(id){if(!confirm('Delete this strategy?'))return;try{const r=await fetch('/api/strategies/'+id,{method:'DELETE'});const j=await r.json();if(j.error)alert('Error: '+j.error);else{await Promise.all([loadStrats(),loadRobotSaved()]);}}catch(e){alert('Error: '+e.message);}}
     async function stratSetDefault(id){if(!confirm('Default bana do? Iska Delete lock ho jayega (purge-symbol par bhi bachega).'))return;try{const r=await P('/api/strategies/'+id+'/protected',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({protected:true})});if(r.error)alert('Error: '+r.error);else{showToast('Strategy #'+id+' DEFAULT ho gaya (delete lock)','success');loadStrats();}}catch(e){alert('Error: '+e.message);}}
 
