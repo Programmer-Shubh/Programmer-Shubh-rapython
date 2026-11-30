@@ -367,6 +367,13 @@ def sync_all(start_date: str = "2026-01-01", log=print,
                 # Fyers /data/history serves ACTIVE contracts only — expired
                 # weeklies answer "Invalid symbol" (and their retries trigger
                 # 429). Keep two nearest weeklies + the monthly expiry.
+                # BUG FIX (30-11): purana `end[:8]+"28"` horizon month ke 28
+                # tak hi jata tha — 29/30/31 ko trigger karne par saare
+                # ACTIVE expiries (next week / next month) filter out ho
+                # jate the aur sync 0 contracts store karta tha. 75-din
+                # horizon se nearest active weekly + monthly dono milte hain.
+                _horizon = (_ist_today() + _dt.timedelta(days=75)).strftime("%Y-%m-%d")
+                exps = expiry_dates(idx, start_date, _horizon)
                 _act = [e for e in exps
                         if (_dt.datetime.strptime(e, "%Y-%m-%d").date() - _ist_today()).days >= 0]
                 # Nearest weekly + current monthly only (2 expiries) — enough

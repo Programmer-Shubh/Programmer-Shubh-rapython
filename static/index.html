@@ -2852,7 +2852,7 @@ let _lastOpenTrdHTML = null;
     function ebUpdateSummary(){try{
         const g=id=>document.getElementById(id)?.value||'';
         const sym=g('eb-symbol')||'NIFTY', tf=g('eb-tf')||'5m';
-        const sl=g('eb-sl')||'0', tp=g('eb-tp')||'0', mode=g('eb-mode')||'intraday';
+        const sl=Math.max(0,parseFloat(g('eb-sl'))||0), tp=Math.max(0,parseFloat(g('eb-tp'))||0), mode=g('eb-mode')||'intraday';
         const inds=[...document.querySelectorAll('.eb-ind:checked')].map(x=>x.value);
         const curLegs=(typeof posLegs!=='undefined'?posLegs:[]);
         const legs=curLegs.map(posLegLabel);
@@ -2884,6 +2884,15 @@ let _lastOpenTrdHTML = null;
     document.addEventListener('change',e=>{if(e.target&&e.target.closest&&e.target.closest('#easy-bt-card')){try{ebUpdateSummary();}catch(_){}try{posInvalidateResults();}catch(_){}}},true);
     // Config badalte hi purana result hata do - warna doosre symbol/leg ka
     // result dikhne se user ko galat symbol/strike samajh aa sakta tha.
+    function posClearResultsUI(){
+        try{
+            window._posBT=null;
+            const c=document.getElementById('pos-results-card'); if(c)c.style.display='none';
+            ['pos-diag','pos-metrics','pos-trade-list','pos-res-badge'].forEach(id=>{
+                const el=document.getElementById(id); if(el)el.innerHTML='';
+            });
+        }catch(e){}
+    }
     function posInvalidateResults(){
         try{
             // Run sequence: config badalne par chalu run ka late result discard.
@@ -2915,8 +2924,13 @@ let _lastOpenTrdHTML = null;
     }
     function posOnSymbolChange(){
         _posSpot=0;_posLot=0;_posExpiry='';_posCtxSym='';_posCtxHint='';_posCtxSrc='';
-        // Primary symbol hamesha chuno me included rakho (payoff isi par).
-        try{const cb=document.querySelector('.eb-sym[value="'+posSymbol()+'"]');if(cb)cb.checked=true;}catch(e){}
+        // Dropdown symbol hi ACTIVE symbol hai — baaki checkboxes uncheck karo.
+        // (Pehle SENSEX select karne par purana BANKNIFTY checkbox checked
+        // rehta tha aur backtest doosre symbol par chal jata tha.)
+        try{
+            const active=posSymbol();
+            document.querySelectorAll('.eb-sym').forEach(cb=>{cb.checked=(cb.value===active);});
+        }catch(e){}
         posUpdatePayoff();
     }
     function posOnSymCheck(){
@@ -3208,7 +3222,8 @@ let _lastOpenTrdHTML = null;
         // SINGLE SOURCE: Easy Builder (eb-*) — symbol/dates/SL/TP/mode/indicators.
         // Legs: multi-leg table se; koi leg na ho to Easy Builder ki single leg.
         const sym=posSymbol(), s=document.getElementById('eb-start')?.value||'', e=document.getElementById('eb-end')?.value||'';
-        const sl=parseFloat(document.getElementById('eb-sl')?.value||'0')||0, tp=parseFloat(document.getElementById('eb-tp')?.value||'0')||0;
+        const sl=Math.max(0,parseFloat(document.getElementById('eb-sl')?.value||'0')||0), tp=Math.max(0,parseFloat(document.getElementById('eb-tp')?.value||'0')||0);
+        try{const els=document.getElementById('eb-sl');if(els&&parseFloat(els.value)<0)els.value=0;}catch(e){}
         const mode=document.getElementById('eb-mode')?.value||'intraday';
         const _ip={'supertrend':{'period':10,'multiplier':3},'adx':{'period':14,'threshold':25},'rsi':{'period':14},'macd':{'fast':12,'slow':26,'signal':9},'ema_cross':{},'bollinger':{'period':20,'std':2},'vwap':{'period':20}};
         let inds=[...document.querySelectorAll('.eb-ind:checked')].map(x=>({id:x.value,params:_ip[x.value]||{}}));
@@ -3318,47 +3333,28 @@ let _lastOpenTrdHTML = null;
             if(dr.coverage_warning||di.coverage_warning) warns.push(dr.coverage_warning||di.coverage_warning);
             const rw=dr.risk_mode_warning||di.risk_warning||'';
             if(rw) warns.push(rw);
-            const chips=[
-                '<span class="badge bg-light text-dark border">Symbols: '+((p.symbols||posSymbols()).join(', ')||'—')+'</span>',
-                '<span class="badge '+(reqTf!==execTf?'bg-warning text-dark':'bg-light text-dark border')+'">TF: '+reqTf+(reqTf!==execTf?(' → <strong>'+execTf+'</strong>'):'')+'</span>',
-                '<span class="badge '+(dr.executed_is_eod_daily?'bg-warning text-dark':'bg-light text-dark border')+'">Source: '+String(res.data_source||'—')+(dr.executed_is_eod_daily?' (EOD daily)':'')+'</span>',
-                '<span class="badge bg-light text-dark border">'+p.start_date+' → '+p.end_date+'</span>',
-                '<span class="badge bg-success">BUY signals: '+(di.signals_buy||0)+'</span>',
-                '<span class="badge bg-danger">SELL signals: '+(di.signals_sell||0)+'</span>',
-                '<span class="badge bg-light text-dark border">Generated: '+(di.signals_generated||0)+' / evaluated: '+(di.signals_evaluated||0)+'</span>',
-                '<span class="badge bg-warning text-dark" title="Signals outside the configured entry time window (IST)">Window-filtered: '+(di.signals_outside_entry_window||0)+'</span>',
-                '<span class="badge bg-secondary" title="Signals blocked by active position / re-entry rules">Rule-blocked: '+(di.signals_blocked_rules||0)+'</span>',
-                '<span class="badge bg-success" title="Actual trades executed">Executed: '+(di.trades_executed||0)+'</span>'
-            ];
-            // Internal server text ko HTML me daalte waqt tag/attribute break
-            // hone se bachao (entity literal likhne ki zaroorat nahi).
+            // SIMPLE diagnostics (user request): 3 concise lines — Data,
+            // Signal funnel, Warning. Poorana 12-chip wala view confusing tha.
             const escX=t=>String(t==null?'':t).replace(/\s+/g,' ').replace(/[<>"&]/g,' ');
-            // Per-symbol executed source + timeframe badge (req: chup-chaap
-            // 1d fallback na ho — kaun sa source/timeframe chala, dikhe).
-            const ss=di.symbol_sources||dr.symbol_sources||{};
-            Object.keys(ss).forEach(k=>{
-                const s=ss[k]||{};
-                chips.push('<span class="badge '+(s.error?'bg-danger':(s.eod_daily&&reqTf!=='1d')?'bg-warning text-dark':'bg-light text-dark border')+
-                    '" title="'+escX(s.error||s.why_zero||'')+'">'+k+' · '+(s.source||'—')+' · '+
-                    (s.executed_timeframe||execTf)+(s.bars?' · '+s.bars+' bars':'')+'</span>');
-            });
+            let covTxt='';
             const cov=di.coverage||{};
             Object.keys(cov).forEach(k=>{
                 const c=cov[k]||{};
-                if(c.data_start||c.days_with_data!==undefined)
-                    chips.push('<span class="badge bg-light text-dark border" title="'+String(c.missing_days||[]).slice(0,150)+'">'+k+' data: '+c.data_start+' → '+c.data_end+' ('+(c.days_with_data||0)+'/'+(c.trading_days||0)+' din, '+(c.intraday_candles||0)+' intraday)</span>');
+                if(c.days_with_data!==undefined)
+                    covTxt+=(covTxt?' · ':'')+k+' '+(c.days_with_data||0)+'/'+(c.trading_days||0)+'din';
             });
-            // Ek-line run summary (har run me, 0 trades me bhi): symbol, TF,
-            // source, date range + BUY/SELL counts.
-            const summ=escX(di.summary||'');
-            const noteTxt=escX(res.note||'').trim();
-            dg.innerHTML='<div class="d-flex flex-wrap gap-1 mb-1">'+chips.join('')+'</div>'+
-                (summ?'<div class="small text-body-secondary mb-1"><i class="bi bi-clipboard-data"></i> '+summ+'</div>':'')+
-                warns.map(w=>'<div class="alert alert-warning py-1 px-2 mb-1"><i class="bi bi-exclamation-triangle"></i> '+escX(w)+'</div>').join('')+
-                (res.data_note?'<div class="text-muted">'+escX(res.data_note)+'</div>':'')+
-                (noteTxt?'<div class="alert alert-info py-1 px-2 mb-1"><i class="bi bi-info-circle"></i> '+noteTxt+'</div>':'')+
-                ((!((m.total_trades)||0))?'<div class="text-muted">0 trades = honest zero (koi fabricated trade nahi).'+
-                    ((res.suggestions||[]).length?' '+res.suggestions.slice(0,2).join(' · '):'')+'</div>':'');
+            const line1='<div class="small"><strong>Data:</strong> '+((p.symbols||posSymbols()).join(', ')||'—')+
+                ' · '+reqTf+(reqTf!==execTf?(' → '+execTf):'')+' · '+String(res.data_source||'—')+
+                (covTxt?(' · '+covTxt):'')+'</div>';
+            const line2='<div class="small"><strong>Signals:</strong> Generated: '+(di.signals_generated||0)+
+                ' → Window-filtered: '+(di.signals_outside_entry_window||0)+
+                ' → Rule-blocked: '+(di.signals_blocked_rules||0)+
+                ' → Executed: '+(di.trades_executed||0)+
+                ' <span class="text-muted">(BUY '+(di.signals_buy||0)+' / SELL '+(di.signals_sell||0)+')</span></div>';
+            const warnTxt=warns.map(escX).join(' ');
+            dg.innerHTML=line1+line2+
+                (warnTxt?'<div class="small text-warning mt-1"><i class="bi bi-exclamation-triangle"></i> '+warnTxt.slice(0,300)+'</div>':'')+
+                ((!((m.total_trades)||0))?'<div class="small text-muted">0 trades = honest zero (koi fabricated trade nahi).</div>':'');
         }
         const fm=document.getElementById('pos-metrics');
         if(fm){
@@ -3394,6 +3390,7 @@ let _lastOpenTrdHTML = null;
         const badge=document.getElementById('pos-res-badge');
         if(badge) badge.innerHTML='<span class="badge '+(pending?'bg-warning text-dark':'bg-danger')+'">'+(pending?'DATA FETCH':'NO RESULT')+'</span>';
         const fm=document.getElementById('pos-metrics'); if(fm) fm.innerHTML='';
+        const dgEl=document.getElementById('pos-diag'); if(dgEl) dgEl.innerHTML='';
         const msg=String((res&&res.error)||err||'Backtest fail ho gaya.');
         const detail=String((res&&res.error_detail)||'');
         const note=String((res&&res.data_note)||'');
@@ -3426,7 +3423,7 @@ let _lastOpenTrdHTML = null;
         let ticker=null;
         try{
             const seq=(window._posRunSeq=(window._posRunSeq||0)+1);
-            window._posBT=null;
+            posClearResultsUI();   // purana/DOOSRE symbol ka result na dikhe
             const req=posReq();
             const btn=document.getElementById('builder-run-btn');
             const setBtn=t=>{if(btn)btn.innerHTML=t;};
