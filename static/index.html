@@ -3739,16 +3739,38 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
         try{ const r=await P('/api/strategies/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); if(r.id){ let _m='Strategy "'+finalName+'" saved! ID: '+r.id; window._editingStratId=null; try{if(r.result_saved)_m+='\nSaved BT: '+(r.result_trades||0)+' trades';}catch(e){} try{const _at=r.auto_trades||[]; if(_at.length)_m+='\nPaper trade lag gaya: Trade #'+_at[0].trade_id+' @ Rs'+_at[0].entry+' (Open Positions me dikhega)';}catch(e){} alert(_m); document.getElementById('r-name').value=''; loadRobotSaved(); await loadStrats(); } else { alert('Error: '+JSON.stringify(r)); } }catch(e){alert('Error: '+e.message);}
     }
      function _parseJsonField(v, fallback){ if(!v) return fallback; if(typeof v==='string'){ try{return JSON.parse(v);}catch(e){return fallback;} } return v; }
-      async function loadApWorker(){
+       // Client-side: har 10 minute se zyada API call na ho isliye local cache use karo.
+    let _apWorkerCache = localStorage.getItem('apWorkerLastTs');
+    let _apCacheValid = _apWorkerCache ? (Date.now() - parseInt(_apWorkerCache) < 600000) : false; // 10 min = 600000 ms
+
+    async function loadApWorker(){
+        // Agar 10 minute se pehle call ho chuka hai to server se laayen bina, cache use karo.
+        if(_apCacheValid){ const wk=window._apWorkerCacheLast; if(wk) displayApWorker(wk); return; }
         try{
             const w=await A('/api/trades/auto-paper-status');
+            window._apWorkerCacheLast = w;
+            localStorage.setItem('apWorkerLastTs', String(Date.now()));
             const wk=w.worker||{};
             const last=(wk.last_daily||{}).placed;
             const els=['dash-ap-worker','tc-ap-worker'].map(id=>document.getElementById(id)).filter(Boolean);
             if(!els.length)return;
             const mkt=wk.market_open===false?' (market band hai - subah khud lagenge)':wk.market_open?' (market khula hai)':'';
             els.forEach(el=>{el.innerHTML='Auto-paper worker: '+(wk.server_ist?('server time '+wk.server_ist):'')+(last!=null?(', aakhri check me '+last+' trade lage'):'' )+mkt+' — signal mile to trade apne-aap lagta hai, button dabana zaroori nahi.';});
-        }catch(e){['dash-ap-worker','tc-ap-worker'].forEach(id=>{const el=document.getElementById(id);if(el)el.textContent='Auto-paper worker: status nahi mila';});}
+            // Cache karo global variable me bhi taake alag se check na pare.
+            window._apWorkerCacheLast = w;
+        }catch(e){
+            // Agar cache pehle bhari ho to use dikhaye bina error dikhaye.
+            if(window._apWorkerCacheLast){ displayApWorker(window._apWorkerCacheLast); return; }
+            ['dash-ap-worker','tc-ap-worker'].forEach(id=>{const el=document.getElementById(id);if(el)el.textContent='Auto-paper worker: status nahi mila';});
+        }
+    }
+
+    function displayApWorker(wk){
+        const last=(wk.last_daily||{}).placed;
+        const els=['dash-ap-worker','tc-ap-worker'].map(id=>document.getElementById(id)).filter(Boolean);
+        if(!els.length)return;
+        const mkt=wk.market_open===false?' (market band hai - subah khud lagenge)':wk.market_open?' (market khula hai)':'';
+        els.forEach(el=>{el.innerHTML='Auto-paper worker: '+(wk.server_ist?('server time '+wk.server_ist):'')+(last!=null?(', aakhri check me '+last+' trade lage'):'' )+mkt+' — signal mile to trade apne-aap lagta hai, button dabana zaroori nahi.';});
     }
     async function loadRobotSaved(){
         try{loadApWorker();}catch(e){}
