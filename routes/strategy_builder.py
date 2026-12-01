@@ -1250,6 +1250,14 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
 
     try:
         symbol = (req.symbol or "NIFTY").upper()
+        # Normalize any name-derived/garbage symbol to a valid canonical one
+        # (e.g. NIFTYPE-sell -> NIFTY). Unknown symbols stay as-is so the
+        # engine can still report "no data" honestly.
+        try:
+            from utils.helpers import normalize_symbol as _norm_sym
+            symbol = _norm_sym(symbol) or symbol
+        except Exception:
+            pass
         start_date = req.start_date or "2026-08-01"
         end_date = req.end_date or "2026-08-20"
         # ---- Auto-seed REAL NSE option data (algotest-style "just works") ----

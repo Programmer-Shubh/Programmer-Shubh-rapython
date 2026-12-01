@@ -76,10 +76,15 @@ def get_spots(symbols: str = ""):
             d = None
         spot = float(d.get("spot") or 0) if d else 0
         if spot > 0:
+            _chg = float(d.get("change") or 0)
+            # WS tick se change 0 aata hai (FP ticks sirf LTP dete hain) —
+            # fresh prev-close se real % change nikaalo taaki 0.00% na dikhe.
+            if abs(_chg) < 0.005:
+                _chg = _free_change_pct(sym, spot)
             result[sym] = {
                 "spot": round(spot, 2),
                 "formatted": f"INR {spot:,.2f}",
-                "change": round(float(d.get("change") or 0), 2),
+                "change": round(_chg, 2),
                 "high": float(d.get("high") or 0),
                 "low": float(d.get("low") or 0),
                 "source": d.get("source", "live"),
@@ -138,10 +143,13 @@ def get_market_watch():
         d = found.get(sym) if isinstance(found, dict) else None
         spot = float(d.get("spot") or 0) if d else 0
         if spot > 0:
+            _chg = float(d.get("change") or 0)
+            if abs(_chg) < 0.005:
+                _chg = _free_change_pct(sym, spot)
             prices[sym] = {
                 "spot": round(spot, 2),
                 "formatted": f"INR {spot:,.2f}",
-                "change": round(float(d.get("change") or 0), 2),
+                "change": round(_chg, 2),
                 "source": d.get("source", "live"),
             }
         else:

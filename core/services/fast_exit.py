@@ -65,6 +65,10 @@ _WS = {
     "connected_at": "",
 }
 _WS_SOCKET = None          # live FyersDataSocket (subscribe/unsubscribe ke liye)
+# Market Watch % change: WS tick bas LTP deta hai, change nahi. Pehli baar
+# previous-close baseline DB/REST se le kar cache karo (ek din ke liye), har
+# tick par (ltp-base)/base*100 se real % change nikalo — 0.00% wali bug yahi thi.
+_WS_BASE = {}              # index symbol -> (baseline_price, day_ymd)
 _SYM_MAP = {}              # fyers symbol -> trade id
 _SYM_MAP_TS = 0.0
 _LAST_RECONCILE = 0.0
@@ -458,6 +462,34 @@ def _trade_by_id(tid):
     return None
 
 
+def _ws_change_pct(symbol, ltp):
+    """Real % change vs previous close for a WS index tick. Baseline once per
+    day from DB previous-close (or the first tick if no DB baseline), then
+    (ltp - base)/base*100. Never returns a hardcoded 0."""
+    try:
+        import datetime as _dt
+        _day = (_dt.datetime.utcnow() + _dt.timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
+        _base = None
+        _hit = _WS_BASE.get(symbol)
+        if _hit and _hit[1] == _day and float(_hit[0] or 0) > 0:
+            _base = float(_hit[0])
+        if not _base:
+            try:
+                from core.services.free_data import _db_prev_close
+                _cands = _db_prev_close(symbol)
+                _base = float(_cands) if _cands and float(_cands) > 0 else None
+            except Exception:
+                _base = None
+            if not _base:
+                _base = float(ltp)  # fallback: pehla tick baseline
+            _WS_BASE[symbol] = (_base, _day)
+        if _base and _base > 0:
+            return round((float(ltp) - _base) / _base * 100.0, 2)
+    except Exception:
+        pass
+    return 0.0
+
+
 def _on_message(message):
     """Fyers WS tick -> usi tick par SL/TP decision (koi candle close wait nahi)."""
     try:
@@ -479,9 +511,10 @@ def _on_message(message):
             if _idx_name:
                 try:
                     from core.services.live_market_data import _live_cache_set
+                    _chg = _ws_change_pct(_idx_name, float(v))
                     _live_cache_set(_idx_name, {
                         "spot": float(v), "formatted": f"INR {float(v):,.2f}",
-                        "change": 0, "high": float(v), "low": float(v),
+                        "change": _chg, "high": float(v), "low": float(v),
                         "source": "fyers_ws"})
                 except Exception:
                     pass

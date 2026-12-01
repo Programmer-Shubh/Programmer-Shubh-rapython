@@ -202,6 +202,43 @@ def lot_source(symbol: str) -> str:
 
 OPTION_INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX"}
 
+# Longest/ambiguous aliases FIRST so BANKNIFTY wins over NIFTY, etc.
+_SYMBOL_ALIASES = (
+    ("BANKNIFTY", "BANKNIFTY"), ("BANK NIFTY", "BANKNIFTY"), ("NIFTY BANK", "BANKNIFTY"),
+    ("MIDCPNIFTY", "MIDCPNIFTY"), ("MIDCAP NIFTY", "MIDCPNIFTY"), ("MID CP NIFTY", "MIDCPNIFTY"),
+    ("FINNIFTY", "FINNIFTY"), ("NIFTY FIN", "FINNIFTY"), ("FIN NIFTY", "FINNIFTY"),
+    ("SENSEX", "SENSEX"), ("BSE SENSEX", "SENSEX"),
+    ("NIFTY 50", "NIFTY"), ("NIFTY50", "NIFTY"), ("NIFTY", "NIFTY"),
+)
+
+
+def normalize_symbol(text):
+    """Map any free-text / name-derived token to a valid canonical symbol.
+
+    'ra nifty option pe sell' -> 'NIFTY' (CE/PE + buy/sell are LEG fields,
+    NEVER part of the underlying). 'NIFTYPE-sell' -> 'NIFTY'. Unknown -> ''
+    (reject loudly; never invent a symbol). Used at save/backtest boundaries
+    so a garbage symbol like NIFTYPE-sell can never be persisted.
+    """
+    import re as _re
+    s = _re.sub(r"[\s_\-]+", " ", str(text or "").strip().upper())
+    tok = _re.sub(r"\s+", "", s)
+    # Match on both word-spaced and compact forms. Compact catches glued junk
+    # like 'NIFTYPE-sell' -> 'NIFTYPESELL' (NIFTY + PE + sell). Longest
+    # aliases are first, so BANKNIFTY wins over NIFTY, MIDCPNIFTY over NIFTY.
+    for alias, canon in _SYMBOL_ALIASES:
+        a_compact = _re.sub(r"\s+", "", alias)
+        if a_compact and a_compact in tok:
+            return canon
+        if _re.search(r"(?<![A-Z0-9])" + _re.escape(alias) + r"(?![A-Z0-9])", s):
+            return canon
+    # Exact canonical token (stocks) — only if it's a known F&O symbol
+    if tok in OPTION_INDICES:
+        return tok
+    if tok in FNO_STOCKS:
+        return tok
+    return ""
+
 # Canonical NSE F&O stock list (options exist ONLY on these + indices).
 # ETFs like GOLDBEES/SILVERBEES have NO options - option backtests/orders
 # on them are fantasy (model Rs1.5 premiums on strikes that can't trade).

@@ -26,15 +26,36 @@ _MIN_INTERVAL = 600
 # bug). 10-min worker cadence har window ko pakka pakadta hai.
 _ENTRY_WINDOW_MIN = 15
 # Observable worker state (heartbeat for /auto-paper-status)
-_STATE = {"threads": {}, "last_daily": {}, "last_live": {}}
+_STATE = {"threads": {}, "last_daily": {}, "last_live": {}, "log": []}
+# User Log: har strategy ke har worker cycle ka chhota snapshot (ring buffer).
+# Client ko "signal checked / skipped reason / order placed" saaf dikhane ke liye.
+_LOG_MAX = 300
+
+
+def _ap_log(sid, name, worker, status, msg=""):
+    """Append one per-strategy cycle entry to the in-memory User Log."""
+    try:
+        import datetime as _ldt
+        _ts = (_ldt.datetime.utcnow() + _ldt.timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+        with _LOCK:
+            _STATE["log"].append({"ts": _ts, "sid": sid, "name": str(name or ""),
+                                  "worker": worker, "status": status,
+                                  "message": str(msg or "")[:240]})
+            if len(_STATE["log"]) > _LOG_MAX:
+                del _STATE["log"][:len(_STATE["log"]) - _LOG_MAX]
+    except Exception:
+        pass
 # Bandwidth saver caches: history refetch was the top per-run eater
 # (120d Yahoo fetch per strategy per worker run + per heartbeat).
 _HIST_CACHE = {}  # (sym, start, end) -> (ts, hist); TTL 6h
 _HIST_TTL = 6 * 3600
 _SIGNAL_CACHE = {}  # (sid, today, cfghash) -> (ts, fires, why); TTL 30 min
 _SIGNAL_TTL = 1800
-_INTRA_CACHE = {}  # sym -> (ts, bars); TTL 15 min (shared across strategies)
-_INTRA_TTL = 900
+_INTRA_CACHE = {}  # sym -> (ts, bars); shared across strategies
+# Intraday signal freshness: pehle 15-min TTL tha — 5m candle close ke baad
+# SuperTrend signal 15 min tak evaluate hi nahi hota tha. Ab 60s: har live
+# worker cycle (60s) par fresh 5m/15m bars, real-time parity ke saath.
+_INTRA_TTL = 60
 
 
 def _beat(name):
@@ -60,7 +81,8 @@ def worker_state():
     with _LOCK:
         st = {"threads": dict(_STATE["threads"]),
               "last_daily": dict(_STATE["last_daily"]),
-              "last_live": dict(_STATE["last_live"])}
+              "last_live": dict(_STATE["last_live"]),
+              "log": list(_STATE.get("log") or [])}
     st["server_ist"] = _now
     st["market_open"] = _open
     return st
@@ -117,19 +139,34 @@ def run_once(min_interval=_MIN_INTERVAL, market_hours=True):
         def _one(_s):
             try:
                 return place_for_strategy(_s.get("id"))
-            except Exception:
-                return {"placed": [], "notes": []}
+            except Exception as _e:
+                return {"placed": [], "notes": [f"signal-check crash: {str(_e)[:100]}"]}
         try:
             import concurrent.futures as _cf_ap
             with _cf_ap.ThreadPoolExecutor(max_workers=4) as _ex_ap:
-                for r in _ex_ap.map(_one, list(rows or [])):
-                    placed.extend(r.get("placed", []))
-                    notes.extend(r.get("notes", [])[:2])
+                _srows = list(rows or [])
+                for _s, r in zip(_srows, _ex_ap.map(_one, _srows)):
+                    _pl = r.get("placed", [])
+                    placed.extend(_pl)
+                    _nt = r.get("notes", []) or []
+                    notes.extend(_nt[:2])
+                    # User Log: clear per-strategy status every cycle
+                    if _pl:
+                        _ap_log(_s.get("id"), _s.get("name"), "daily", "order placed",
+                                f"{len(_pl)} trade(s): " + ", ".join(str(p.get("trade_id", "")) for p in _pl[:4]))
+                    else:
+                        _ap_log(_s.get("id"), _s.get("name"), "daily", "skipped",
+                                " | ".join(_nt[:3]) or r.get("skipped", "") or "no signal")
         except Exception:
             for _s in rows or []:
                 r = _one(_s)
-                placed.extend(r.get("placed", []))
-                notes.extend(r.get("notes", [])[:2])
+                _pl = r.get("placed", [])
+                placed.extend(_pl)
+                _nt = r.get("notes", []) or []
+                notes.extend(_nt[:2])
+                _ap_log(_s.get("id"), _s.get("name"), "daily",
+                        "order placed" if _pl else "skipped",
+                        (f"{len(_pl)} trade(s)" if _pl else " | ".join(_nt[:3]) or "no signal"))
         return {"placed": placed, "skipped": "", "notes": notes[:10]}
     except Exception as e:
         return {"placed": [], "skipped": f"error: {e}"[:150]}
@@ -1089,22 +1126,36 @@ def live_signal_pass(min_interval=240):
         def _one_live(_s):
             try:
                 return place_for_strategy(_s.get("id"), signal_check="intraday")
-            except Exception:
-                return {"placed": [], "notes": []}
+            except Exception as _e:
+                return {"placed": [], "notes": [f"live signal-check crash: {str(_e)[:100]}"]}
         try:
             import concurrent.futures as _cf_lv
             with _cf_lv.ThreadPoolExecutor(max_workers=4) as _ex_lv:
-                for r in _ex_lv.map(_one_live, list(rows or [])):
-                    placed.extend(r.get("placed", []))
-                    notes.extend(r.get("notes", [])[:2])
+                _srows = list(rows or [])
+                for _s, r in zip(_srows, _ex_lv.map(_one_live, _srows)):
+                    _pl = r.get("placed", [])
+                    placed.extend(_pl)
+                    _nt = r.get("notes", []) or []
+                    notes.extend(_nt[:2])
+                    if _pl:
+                        _ap_log(_s.get("id"), _s.get("name"), "live", "order placed",
+                                f"{len(_pl)} trade(s): " + ", ".join(str(p.get("trade_id", "")) for p in _pl[:4]))
+                    else:
+                        _ap_log(_s.get("id"), _s.get("name"), "live", "skipped",
+                                " | ".join(_nt[:3]) or "no 15m signal")
         except Exception:
             for s in rows or []:
                 try:
                     r = place_for_strategy(s.get("id"), signal_check="intraday")
-                    placed.extend(r.get("placed", []))
-                    notes.extend(r.get("notes", [])[:2])
-                except Exception:
-                    continue
+                    _pl = r.get("placed", [])
+                    placed.extend(_pl)
+                    _nt = r.get("notes", []) or []
+                    notes.extend(_nt[:2])
+                    _ap_log(s.get("id"), s.get("name"), "live",
+                            "order placed" if _pl else "skipped",
+                            (f"{len(_pl)} trade(s)" if _pl else " | ".join(_nt[:3]) or "no 15m signal"))
+                except Exception as _e:
+                    _ap_log(s.get("id"), s.get("name"), "live", "error", str(_e)[:120])
         return {"placed": placed, "notes": notes[:12]}
     except Exception as e:
         return {"placed": [], "notes": [f"error: {e}"[:150]]}
@@ -1199,16 +1250,17 @@ def start_background(interval_s=600):
             pass
 
     def _loop():
-        _onescan()
+        # NON-BLOCKING: har cycle chala hi rehta hai — koi bhi exception
+        # thread ko permanently kill nahi karta (pehle break tha).
         while True:
             try:
-                time.sleep(interval_s)
                 _onescan()
             except Exception:
-                try:
-                    time.sleep(interval_s)
-                except Exception:
-                    break
+                pass
+            try:
+                time.sleep(interval_s)
+            except Exception:
+                time.sleep(1)  # never exit the worker loop
     try:
         th = threading.Thread(target=_loop, name="auto-paper", daemon=True)
         th.start()
@@ -1241,17 +1293,18 @@ def start_live_background(interval_s=300):
             pass
 
     def _loop():
-        try:
-            time.sleep(60)
-        except Exception:
-            return
-        _onescan()
+        # NON-BLOCKING: turant pehla scan (pehle 60s sleep tha — Render free
+        # tier par process recycle hone par worker kabhi start hi nahi hota
+        # tha), aur koi exception loop ko kabhi break nahi karta.
         while True:
             try:
-                time.sleep(interval_s)
                 _onescan()
             except Exception:
-                break
+                pass
+            try:
+                time.sleep(interval_s)
+            except Exception:
+                time.sleep(1)  # never exit the worker loop
     try:
         th = threading.Thread(target=_loop, name="live-signals", daemon=True)
         th.start()

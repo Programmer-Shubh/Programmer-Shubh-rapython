@@ -96,7 +96,7 @@ class OptionScanner:
                      "SENSEX", "BANKEX", "RELIANCE", "HDFCBANK", "ICICIBANK",
                      "TCS", "INFY", "ITC", "SBIN", "POWERGRID", "TATAMOTORS"]
     _INTRA_CACHE = {}
-    _INTRA_TTL = 120
+    _INTRA_TTL = 60   # 5m candle freshness for real-time evaluation (was 120s)
 
     def __init__(self):
         self.indicators = IndicatorEngine()

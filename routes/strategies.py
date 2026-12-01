@@ -664,6 +664,16 @@ def save_strategy(req: StrategyRequest):
     except Exception:
         pass
     db = Database.get_instance()
+    # Symbol normalization: 'NIFTYPE-sell' / 'ra nifty option pe sell' jaise
+    # gadbad symbol kabh persist na ho. CE/PE + buy/sell leg fields hain,
+    # underlying nahi — normalize_symbol sirf valid index/stock deta hai.
+    try:
+        from utils.helpers import normalize_symbol as _norm_sym
+        _sym = _norm_sym(req.symbol) or _norm_sym(req.name)
+        if _sym:
+            req.symbol = _sym
+    except Exception:
+        pass
     data = {
         "name": req.name,
         "symbol": req.symbol,
