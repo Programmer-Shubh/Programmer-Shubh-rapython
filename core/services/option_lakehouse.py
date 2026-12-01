@@ -46,6 +46,16 @@ OPTION_TICKS_ROOT.mkdir(parents=True, exist_ok=True)
 _COMPRESSION = "zstd"
 _ROW_GROUP_SIZE = 50_000
 
+# Backtest speed: intraday bars call query_option_ticks THOUSANDS of times
+# (one per premium lookup, per bar, per leg). Same (symbol, mode, expiry, date,
+# option_type, strike) is asked repeatedly within one run — cache the returned
+# Polars frame for a short TTL. Bounded LRU (512) + 90s TTL keeps memory sane
+# on free tier while cutting parquet/DuckDB scans from thousands to a handful.
+_QUERY_CACHE = {}
+_QUERY_CACHE_LOCK = threading.Lock()
+_QUERY_CACHE_MAX = 512
+_QUERY_CACHE_TTL = 90.0
+
 # Single source of truth schema (Polars) for all ingestion/query paths.
 OPTION_TICK_SCHEMA = {
     "timestamp": pl.Utf8,          # IST "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DD HH:MM"
@@ -248,6 +258,38 @@ def _duckdb_conn() -> duckdb.DuckDBPyConnection:
 
 
 def query_option_ticks(
+    underlying: str,
+    data_mode: str,
+    expiry: str,
+    start_date: str,
+    end_date: str,
+    option_type: Optional[str] = None,
+    strike: Optional[float] = None,
+    limit: int = 100_000,
+) -> pl.DataFrame:
+    """Cached wrapper: repeated identical queries (intraday backtest premium
+    lookups) return the memoized Polars frame instead of a fresh parquet scan.
+    Short TTL so newly-written ticks still become visible across runs."""
+    _key = (str(underlying), str(data_mode), str(expiry), str(start_date)[:10],
+            str(end_date)[:10], str(option_type or "").upper(),
+            None if strike is None else float(strike), int(limit))
+    _now = _time.monotonic()
+    with _QUERY_CACHE_LOCK:
+        _hit = _QUERY_CACHE.get(_key)
+        if _hit and (_now - _hit[0]) < _QUERY_CACHE_TTL:
+            return _hit[1]
+    _df = _query_option_ticks_uncached(underlying, data_mode, expiry, start_date,
+                                       end_date, option_type, strike, limit)
+    with _QUERY_CACHE_LOCK:
+        _QUERY_CACHE[_key] = (_now, _df)
+        if len(_QUERY_CACHE) > _QUERY_CACHE_MAX:
+            # Drop oldest by insertion time (dict preserves order).
+            for _k in list(_QUERY_CACHE.keys())[:len(_QUERY_CACHE) - _QUERY_CACHE_MAX]:
+                _QUERY_CACHE.pop(_k, None)
+    return _df
+
+
+def _query_option_ticks_uncached(
     underlying: str,
     data_mode: str,
     expiry: str,

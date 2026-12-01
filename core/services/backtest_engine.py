@@ -47,6 +47,12 @@ class BacktestEngine:
         self.initial_capital = 1000000.0
         self.ohlc_cache = {}
         self.premium_cache = {}
+        # Clock-aware premium cache: intraday bars have a different premium at
+        # each bar_time, so a date-only key was unsafe and bypassed for intraday
+        # (=> thousands of parquet/DuckDB scans). Key includes bar clock —
+        # same bar+contract asked repeatedly (entry, SL/TP, exit, provenance)
+        # now resolved once. Capped to avoid unbounded memory on long ranges.
+        self._intraday_prem_cache = {}
         self.bt_symbol = ""
         self.bt_expiry = ""
         self.implied_volatility = None  # None = us din ka REAL IV (model IV banned)
@@ -3492,7 +3498,14 @@ class BacktestEngine:
         key = f"{date}_{strike}_{option_type}_e"
         _intra = self._intraday_bar()
         # Intraday bar: the date-only cache holds a DAILY open print (one
-        # value for the whole session). Never use it for a clocked bar.
+        # value for the whole session). Never use it for a clocked bar —
+        # use the clock-aware cache instead (same bar+contract resolved once).
+        _ckey = None
+        if _intra:
+            _ckey = (str(date)[:10], str(strike), str(option_type or "").upper(),
+                     str(getattr(self, "_cur_bar_time", "") or ""), "e")
+            if _ckey in self._intraday_prem_cache:
+                return self._intraday_prem_cache[_ckey]
         if not _intra and key in self.premium_cache:
             return self.premium_cache[key]
         # DATA HONESTY: REAL option prints only (lakehouse tick/1m_chain or
@@ -3505,6 +3518,10 @@ class BacktestEngine:
         if val and float(val) > 0:
             if not _intra:
                 self.premium_cache[key] = float(val)
+            elif _ckey is not None:
+                self._intraday_prem_cache[_ckey] = float(val)
+                if len(self._intraday_prem_cache) > 20000:
+                    self._intraday_prem_cache.clear()
             return float(val)
         # Real LTP from live market - only in live mode
         if self.is_live:
@@ -3563,6 +3580,12 @@ class BacktestEngine:
             return max(float(spot or 0), 0.01)
         key = f"{date}_{strike}_{option_type}_c"
         _intra = self._intraday_bar()
+        _ckey = None
+        if _intra:
+            _ckey = (str(date)[:10], str(strike), str(option_type or "").upper(),
+                     str(getattr(self, "_cur_bar_time", "") or ""), "c", str(anchor_exp or ""))
+            if _ckey in self._intraday_prem_cache:
+                return self._intraday_prem_cache[_ckey]
         if not _intra and key in self.premium_cache:
             return self.premium_cache[key]
         # REAL exit print: lakehouse tick/1m_chain first, then local bhavcopy.
@@ -3574,6 +3597,10 @@ class BacktestEngine:
         if val and float(val) > 0:
             if not _intra:
                 self.premium_cache[key] = float(val)
+            elif _ckey is not None:
+                self._intraday_prem_cache[_ckey] = float(val)
+                if len(self._intraday_prem_cache) > 20000:
+                    self._intraday_prem_cache.clear()
             return float(val)
         # Real live LTP fallback - only in live mode
         if self.is_live:
@@ -4347,6 +4374,10 @@ class BacktestEngine:
 
     def _reset(self):
         self.ohlc_cache = {}
+        try:
+            self._intraday_prem_cache = {}
+        except Exception:
+            pass
         self.bt_symbol = ""
         self.bt_expiry = ""
         self._explicit_expiry = False  # legs expiry_date = fixed contract (respect it)
