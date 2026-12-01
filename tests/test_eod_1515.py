@@ -59,6 +59,27 @@ def test_intraday_exits_at_1515_positional_carries(monkeypatch):
         _cleanup(tm)
 
 
+def test_stale_overnight_intraday_closed_any_time(monkeypatch):
+    """Kal ka intraday trade aaj open reh jaye to turant square-off — warna
+    'open position running' se saari strategies block ho jati thin."""
+    from core.models.trade_model import TradeModel
+    monkeypatch.setattr(TradeModel, "get_option_premium", lambda *a, **k: 90.0)
+    tm = TradeModel()
+    _cleanup(tm)
+    try:
+        # _now() hook is fixed at 2026-10-14 — stale entry must be an earlier date
+        yesterday = "2026-10-13"
+        t_stale = _mk(tm, "intraday", entry_date=yesterday)
+        # 10:00 AM (well before 15:15) — stale trade must still close
+        hit = tm.close_intraday_trades(user_id=UID, _now=_now(10, 0))
+        assert any(h["id"] == int(t_stale) for h in hit), hit
+        assert any(h["reason"] == "intraday_stale_eod" for h in hit), hit
+        assert tm.db.fetch_one(
+            "SELECT status FROM paper_trades WHERE id=?", [int(t_stale)])["status"] == "closed"
+    finally:
+        _cleanup(tm)
+
+
 def test_no_exit_before_1515(monkeypatch):
     from core.models.trade_model import TradeModel
     tm = TradeModel()

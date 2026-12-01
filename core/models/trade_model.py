@@ -166,13 +166,31 @@ class TradeModel:
         hit = []
         try:
             now = _now or self._ist_now()
-            if now.time() < __import__("datetime").time(15, 15):
-                return hit
             today = now.strftime("%Y-%m-%d")
             opens = self.db.fetch_all(
                 "SELECT * FROM paper_trades WHERE user_id=? AND status='open'"
                 " AND COALESCE(trade_type,'intraday')='intraday'", [user_id]
             )
+            # STALE overnight intraday trades must NEVER block new entries.
+            # Pehle sirf 15:15 ke baad close hote the — agar process 15:15 par
+            # band tha (Render recycle) to kal ka intraday trade aaj tak open
+            # reh jata tha aur saari strategies "open position running" se
+            # block ho jati thin. Purane din ka intraday trade ab turant square-off.
+            for t in list(opens or []):
+                try:
+                    if str(t.get("entry_date") or "")[:10] < today:
+                        cur, _src = self._forced_exit_price(t)
+                        self.close_trade(t["id"], float(cur), today, exit_status="intraday_stale_eod")
+                        hit.append({"id": t["id"], "reason": "intraday_stale_eod",
+                                    "exit_price": round(float(cur), 2)})
+                        try:
+                            opens.remove(t)
+                        except Exception:
+                            pass
+                except Exception:
+                    continue
+            if now.time() < __import__("datetime").time(15, 15):
+                return hit
         except Exception:
             return hit
         for t in opens or []:

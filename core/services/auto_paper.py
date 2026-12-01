@@ -138,7 +138,17 @@ def run_once(min_interval=_MIN_INTERVAL, market_hours=True):
         # pass minutes lag karta tha ("daily trade late").
         def _one(_s):
             try:
-                return place_for_strategy(_s.get("id"))
+                # Timeframe-aware gate: intraday (5m/15m) strategies ko 180s
+                # daily backtest se mat chalao (timeout hota tha) — unka signal
+                # live 15m gate se check karo (wahi live worker bhi karta hai).
+                import json as _js2
+                try:
+                    _ad = _js2.loads(_s.get("advanced_options") or "{}")
+                except Exception:
+                    _ad = {}
+                _tf = str((_ad.get("timeframe") or _s.get("timeframe") or "1d")).lower()
+                _gate = "intraday" if _tf in ("1m", "5m", "15m", "30m", "1h") else "daily"
+                return place_for_strategy(_s.get("id"), signal_check=_gate)
             except Exception as _e:
                 return {"placed": [], "notes": [f"signal-check crash: {str(_e)[:100]}"]}
         try:
