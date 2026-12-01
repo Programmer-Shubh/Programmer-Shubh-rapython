@@ -16,21 +16,38 @@ def fetch_nse_option_chain(symbol: str) -> dict:
         return {}
     out = {}
     try:
-        s = requests.Session()
-        s.headers.update({
+        _hdr = {
             "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                            "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"),
             "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9",
             "Referer": "https://www.nseindia.com/option-chain",
             "Connection": "keep-alive",
-        })
+        }
+        # Cloud par direct NSE block hota hai — configured egress proxy (fixed
+        # IP) se attempt karo taaki LIVE NSE chain Render par bhi load ho aur
+        # live prices NSE se match karein. Proxy fail ho to neeche direct path.
+        r = None
         try:
-            s.get("https://www.nseindia.com", timeout=5)
+            from core.services.egress_proxy import cfg as _pcfg, sync_request as _sreq
+            if _pcfg().get("configured"):
+                try:
+                    _sreq("GET", "https://www.nseindia.com", headers=_hdr, timeout=5)
+                except Exception:
+                    pass
+                r = _sreq("GET", "https://www.nseindia.com/api/option-chain-indices",
+                          headers=_hdr, params={"symbol": sym}, timeout=8)
         except Exception:
-            pass
-        r = s.get("https://www.nseindia.com/api/option-chain-indices",
-                  params={"symbol": sym}, timeout=7)
-        if r.status_code != 200:
+            r = None
+        if r is None or getattr(r, "status_code", 0) != 200:
+            s = requests.Session()
+            s.headers.update(_hdr)
+            try:
+                s.get("https://www.nseindia.com", timeout=5)
+            except Exception:
+                pass
+            r = s.get("https://www.nseindia.com/api/option-chain-indices",
+                      params={"symbol": sym}, timeout=7)
+        if getattr(r, "status_code", 0) != 200:
             _NSE_CHAIN_FAIL[sym] = now
             return {}
         j = r.json() or {}

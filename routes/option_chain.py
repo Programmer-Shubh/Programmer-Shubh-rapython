@@ -240,8 +240,11 @@ def get_live_chain(symbol: str, expiry: str = ""):
     req_expiry = str(expiry or "").strip()[:10]
     if req_expiry.lower() in ("live", "live data", ""):
         req_expiry = ""
-    # 0) Real NSE chain when NOT on cloud (local/home IP - exact NSE match).
-    # On Render/cloud NSE blocks the IP, so this is skipped (fast, no timeouts).
+    # 0) Real NSE chain (exact NSE live prices). Local = direct; cloud = via
+    # configured egress proxy (fixed IP) — ab Render par bhi NSE chain load
+    # hoti hai aur live prices NSE se match karte hain. Pehle cloud par NSE
+    # skip tha aur slow per-contract model lookups se endpoint timeout hota tha.
+    _step = get_strike_step(sym) or 50
     try:
         from core.services.nse_client import is_cloud as _is_cloud, nse_fetch_option_chain_v3
         if not _is_cloud():
@@ -250,12 +253,40 @@ def get_live_chain(symbol: str, expiry: str = ""):
                 _atm = nse.get("atm") or 0
                 _rows = []
                 for r in nse["rows"]:
+                    if _atm and abs(float(r.get("strike") or 0) - _atm) > 10 * _step:
+                        continue
                     _rows.append({"strike": r["strike"], "distance": int(r["strike"] - _atm) if _atm else 0,
                                   "ce_ltp": r.get("ce_ltp", 0), "ce_oi": r.get("ce_oi", 0), "ce_vol": r.get("ce_vol", 0), "ce_iv": r.get("ce_iv", 0), "ce_oi_change": r.get("ce_oi_change", 0),
                                   "pe_ltp": r.get("pe_ltp", 0), "pe_oi": r.get("pe_oi", 0), "pe_vol": r.get("pe_vol", 0), "pe_iv": r.get("pe_iv", 0), "pe_oi_change": r.get("pe_oi_change", 0)})
                 return {"symbol": sym, "spot": nse.get("spot", 0), "atm": _atm, "rows": _rows,
                         "source": "nse", "expiry": nse.get("expiry", ""), "pcr": nse.get("pcr"),
                         "timestamp": nse.get("timestamp", "")}
+    except Exception:
+        pass
+    # 0b) Cloud: proxy-aware NSE chain (free_data.fetch_nse_option_chain already
+    # routes through egress proxy when configured). Fast + real NSE LTPs.
+    try:
+        from core.services.nse_client import is_cloud as _is_cloud2
+        if _is_cloud2():
+            from core.services.free_data import fetch_nse_option_chain as _fnc
+            _chain = _fnc(sym) or {}  # {expiry: {strike: {CE,PE}}}
+            if _chain:
+                _exp = req_expiry if (req_expiry and req_expiry in _chain) else sorted(_chain.keys())[-1]
+                _emap = _chain.get(_exp) or {}
+                _spot = live.get_spot_price(sym)
+                _atm = round(_spot / _step) * _step if _spot > 0 else 0
+                _rows = []
+                for _st in sorted(_emap):
+                    if _atm and abs(_st - _atm) > 10 * _step:
+                        continue
+                    _p = _emap[_st]
+                    _rows.append({"strike": _st, "distance": int(_st - _atm) if _atm else 0,
+                                  "ce_ltp": _p.get("CE", 0), "pe_ltp": _p.get("PE", 0),
+                                  "ce_oi": 0, "pe_oi": 0, "ce_vol": 0, "pe_vol": 0,
+                                  "ce_iv": 0, "pe_iv": 0})
+                if _rows:
+                    return {"symbol": sym, "spot": _spot, "atm": _atm, "rows": _rows,
+                            "source": "nse", "expiry": _exp}
     except Exception:
         pass
     # 1) DB chain ONLY if fresh (trade_date == today IST). A stale EOD chain
@@ -329,11 +360,15 @@ def get_live_chain(symbol: str, expiry: str = ""):
             except Exception:
                 continue
     db_strikes = sorted(set(k[0] for k in oi_map)) if oi_map else []
+    # Limit to ATM ± 10 strikes (21 rows). Pura 158-strike chain har load par
+    # 30+ contract price lookups karta tha -> Render par timeout. UI ko near-ATM
+    # chain chahiye; isse load turant hota hai aur live prices bhi match rehte hain.
+    _N = 10
     if db_strikes:
-        all_strikes = db_strikes
+        all_strikes = [s for s in db_strikes if abs(s - atm) <= _N * step][: (_N * 2 + 1)] if atm else db_strikes[: (_N * 2 + 1)]
         src = "db"
     elif spot > 0 and atm > 0:
-        all_strikes = [atm + i * step for i in range(-7, 8) if atm + i * step > 0]
+        all_strikes = [atm + i * step for i in range(-_N, _N + 1) if atm + i * step > 0]
         src = "model"
     else:
         all_strikes = []
