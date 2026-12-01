@@ -883,6 +883,14 @@ def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=Non
     if missing:
         live = {}
         _tier = {}          # key -> source tier
+        # HARD TIME BUDGET: cloud par chain endpoint ko 12s se zyada hang na
+        # hone do. Har slow tier se pehle budget check — over ho to baki tiers
+        # skip aur model fallback se turant chain return. (Pehle 4× network
+        # tiers × retries = 60s+ → option chain timeout.)
+        _budget_start = time.time()
+        _BUDGET_S = 12.0
+        def _over():
+            return (time.time() - _budget_start) > _BUDGET_S
         # Tier 0: NSE chain map, ONLY when its expiry == requested expiry
         # (a weekly LTP must never price a monthly contract).
         try:
@@ -899,7 +907,7 @@ def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=Non
         # contract land on the SAME price.
         try:
             _need = [k for k in missing if k not in live]
-            if _need:
+            if _need and not _over():
                 _fc = _fyers_chain_ltp(sym, expiry_ymd, _need)
                 for _k, _v in _fc.items():
                     live[_k] = _v
@@ -913,22 +921,29 @@ def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=Non
         except Exception:
             pass
         # Tier 1c: NSE live option chain (index options) - real LTP bina
-        # kisi broker data-subscription ke.
+        # kisi broker data-subscription ke. FAST PATH: NSE chain ek hi baar
+        # fetch karo (poora chain map) aur sab contracts usse price karo —
+        # pehle har contract ke liye alag fetch (8 × slow network) hota tha
+        # jo cloud par option-chain endpoint ko timeout karta tha.
         try:
             _nse_missing = [k for k in missing if k not in live]
-            if _nse_missing:
-                from core.services.free_data import nse_chain_ltp as _nlt
-                for _k in _nse_missing[:8]:  # limited: NSE fetch slow/guarded
-                    _v = _nlt(sym, _k[0], _k[1], expiry_ymd)
-                    if _v and _v > 0:
-                        live[_k] = _v
-                        _tier[_k] = "nse-chain"
+            if _nse_missing and not _over():
+                from core.services.free_data import fetch_nse_option_chain as _fnc
+                _nmap_all = _fnc(sym) or {}
+                _emap = _nmap_all.get(str(expiry_ymd)[:10]) or {}
+                if _emap:
+                    for _k in _nse_missing:
+                        _row = _emap.get(float(_k[0])) or _emap.get(int(_k[0])) or {}
+                        _v = _row.get(_k[1], 0)
+                        if _v and float(_v) > 0:
+                            live[_k] = float(_v)
+                            _tier[_k] = "nse-chain"
         except Exception:
             pass
         # Tier 1b: Angel token batch (anything with NFO symbol)
         try:
             still = [k for k in missing if k not in live]
-            if still:
+            if still and not _over():
                 _ab = _angel_batch_ltp(sym, still, expiry_ymd)
                 for _k, _v in _ab.items():
                     live[_k] = _v
