@@ -333,6 +333,13 @@ async def _startup_background():
         _th_seed.Thread(target=_seed_defaults, daemon=True).start()
     except: pass
     try:
+        # Morning rehydration (09:00-09:15 IST) + boot recovery: restore
+        # durable worker state, normalize symbols, warm 5m/15m bars for active
+        # PAPER ON strategies so trades fire reliably after restart/redeploy.
+        from core.services.morning_rehydrate import start_background as _rehydrate_start
+        _rehydrate_start()
+    except: pass
+    try:
         print("[lifespan] background systems scheduled", flush=True)
     except: pass
 

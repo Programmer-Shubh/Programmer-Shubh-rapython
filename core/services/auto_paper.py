@@ -32,19 +32,72 @@ _STATE = {"threads": {}, "last_daily": {}, "last_live": {}, "log": []}
 _LOG_MAX = 300
 
 
-def _ap_log(sid, name, worker, status, msg=""):
-    """Append one per-strategy cycle entry to the in-memory User Log."""
+def _ap_log(sid, name, worker, status, msg="", timeframe="", bar_time="", order=None):
+    """Append one per-strategy cycle entry to the User Log.
+
+    Entry carries timeframe, bar_timestamp, price/signal context, exact skip
+    reason, and (on fill) order details — persisted to DB via settings so the
+    log survives restarts/redeploys (see _persist_worker_state).
+    """
     try:
         import datetime as _ldt
         _ts = (_ldt.datetime.utcnow() + _ldt.timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+        _entry = {"ts": _ts, "sid": sid, "name": str(name or ""),
+                  "worker": worker, "status": status,
+                  "timeframe": str(timeframe or ""), "bar_time": str(bar_time or ""),
+                  "message": str(msg or "")[:240], "order": order or {}}
         with _LOCK:
-            _STATE["log"].append({"ts": _ts, "sid": sid, "name": str(name or ""),
-                                  "worker": worker, "status": status,
-                                  "message": str(msg or "")[:240]})
+            _STATE["log"].append(_entry)
             if len(_STATE["log"]) > _LOG_MAX:
                 del _STATE["log"][:len(_STATE["log"]) - _LOG_MAX]
+        _persist_worker_state()
     except Exception:
         pass
+
+
+def _persist_worker_state():
+    """Mirror in-memory worker state (threads, last_* , recent log) into the
+    durable `settings` table so it survives Render restarts/redeploys."""
+    try:
+        import json as _js3
+        from core.models.database import Database
+        db = Database.get_instance()
+        with _LOCK:
+            _snap = {"threads": dict(_STATE.get("threads") or {}),
+                     "last_daily": dict(_STATE.get("last_daily") or {}),
+                     "last_live": dict(_STATE.get("last_live") or {}),
+                     "log": list((_STATE.get("log") or [])[-50:])}
+        _val = _js3.dumps(_snap, default=str)
+        try:
+            db.execute("INSERT INTO settings (setting_key,setting_value,updated_at) VALUES "
+                       "('auto_paper_worker_state',?,CURRENT_TIMESTAMP) ON CONFLICT(setting_key) "
+                       "DO UPDATE SET setting_value=excluded.setting_value,updated_at=CURRENT_TIMESTAMP", [_val])
+        except Exception:
+            db.execute("INSERT OR REPLACE INTO settings (setting_key,setting_value,updated_at) "
+                       "VALUES ('auto_paper_worker_state',?,CURRENT_TIMESTAMP)", [_val])
+    except Exception:
+        pass
+
+
+def _load_worker_state():
+    """Restore persisted worker state at startup (restart/redeploy recovery)."""
+    try:
+        import json as _js4
+        from core.models.database import Database
+        db = Database.get_instance()
+        row = db.fetch_one("SELECT setting_value FROM settings WHERE setting_key='auto_paper_worker_state'")
+        if not row or not row.get("setting_value"):
+            return False
+        snap = _js4.loads(row["setting_value"])
+        with _LOCK:
+            for k in ("threads", "last_daily", "last_live"):
+                if isinstance(snap.get(k), dict):
+                    _STATE[k] = snap[k]
+            if isinstance(snap.get("log"), list):
+                _STATE["log"] = snap["log"][-_LOG_MAX:]
+        return True
+    except Exception:
+        return False
 # Bandwidth saver caches: history refetch was the top per-run eater
 # (120d Yahoo fetch per strategy per worker run + per heartbeat).
 _HIST_CACHE = {}  # (sym, start, end) -> (ts, hist); TTL 6h
@@ -138,17 +191,12 @@ def run_once(min_interval=_MIN_INTERVAL, market_hours=True):
         # pass minutes lag karta tha ("daily trade late").
         def _one(_s):
             try:
-                # Timeframe-aware gate: intraday (5m/15m) strategies ko 180s
-                # daily backtest se mat chalao (timeout hota tha) — unka signal
-                # live 15m gate se check karo (wahi live worker bhi karta hai).
-                import json as _js2
-                try:
-                    _ad = _js2.loads(_s.get("advanced_options") or "{}")
-                except Exception:
-                    _ad = {}
-                _tf = str((_ad.get("timeframe") or _s.get("timeframe") or "1d")).lower()
-                _gate = "intraday" if _tf in ("1m", "5m", "15m", "30m", "1h") else "daily"
-                return place_for_strategy(_s.get("id"), signal_check=_gate)
+                # Per-strategy TIMEFRAME AUTHORITY (single source of truth):
+                # saved 5m/15m/1d hi use karo — koi silent fallback nahi.
+                from utils.helpers import resolve_timeframe as _rt, is_intraday_timeframe as _iit
+                _tf = _rt(_s.get("advanced_options"), _s.get("timeframe"))
+                _gate = "intraday" if _iit(_tf) else "daily"
+                return place_for_strategy(_s.get("id"), signal_check=_gate, timeframe=_tf)
             except Exception as _e:
                 return {"placed": [], "notes": [f"signal-check crash: {str(_e)[:100]}"]}
         try:
@@ -160,13 +208,19 @@ def run_once(min_interval=_MIN_INTERVAL, market_hours=True):
                     placed.extend(_pl)
                     _nt = r.get("notes", []) or []
                     notes.extend(_nt[:2])
-                    # User Log: clear per-strategy status every cycle
+                    # User Log: timeframe + bar + price/signal context + exact skip reason
+                    from utils.helpers import resolve_timeframe as _rt_d
+                    _tf = _rt_d(_s.get("advanced_options"), _s.get("timeframe"))
                     if _pl:
+                        _ord = [{"order_id": str(p.get("trade_id", "")),
+                                 "symbol": str(s.get("symbol") or ""),
+                                 "side": str((_s.get("legs") or [{}])[0].get("transaction") or ""),
+                                 "qty": p.get("qty", 1), "price": p.get("entry", 0)} for p in _pl[:4]]
                         _ap_log(_s.get("id"), _s.get("name"), "daily", "order placed",
-                                f"{len(_pl)} trade(s): " + ", ".join(str(p.get("trade_id", "")) for p in _pl[:4]))
+                                f"{len(_pl)} trade(s)", timeframe=_tf, order=_ord)
                     else:
                         _ap_log(_s.get("id"), _s.get("name"), "daily", "skipped",
-                                " | ".join(_nt[:3]) or r.get("skipped", "") or "no signal")
+                                " | ".join(_nt[:3]) or r.get("skipped", "") or "no signal", timeframe=_tf)
         except Exception:
             for _s in rows or []:
                 r = _one(_s)
@@ -506,10 +560,11 @@ def _legs_for_backtest_trade(t, legs):
         return [dict(l) for l in (legs or [])], False
 
 
-def _intraday_signal(sid, s, today, need_more_than=0):
-    """Live 15m-bar signal check: runs the strategy's own indicators on
-    fresh intraday bars and returns the legs that fired TODAY.
-    Returns (fired_legs_or_None, note). Never raises."""
+def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
+    """Live bar signal check on the strategy's OWN timeframe (5m/15m/1h):
+    runs the strategy's own indicators on fresh intraday bars and returns the
+    legs that fired TODAY. NEVER falls back to a hardcoded 15m.
+    Returns (fired_legs_or_None, note, strike, price). Never raises."""
     import json as _js
     try:
         sym = str(s.get("symbol") or "").upper()
@@ -532,44 +587,50 @@ def _intraday_signal(sid, s, today, need_more_than=0):
             _adv0 = dict(_adv0)
             _adv0["timeframe"] = str(s.get("timeframe") or "").strip()
         try:
-            # Bandwidth saver: 15m bars shared across strategies, 15-min TTL
-            # (was: fresh fetch per strategy per 5-min run).
-            _tf0 = str((_adv0 or {}).get("timeframe") or "15m").lower()
-            if _tf0 not in ("1m", "5m", "15m", "30m", "1h"):
-                _tf0 = "15m"
+            # Per-strategy TIMEFRAME AUTHORITY: use the resolved TF (5m/15m/etc)
+            # from the caller / saved config — NO hardcoded 15m fallback.
+            from utils.helpers import resolve_timeframe as _rtf
+            _tf0 = _rtf(timeframe or _adv0, s.get("timeframe"))
             _ick = (sym, _tf0)
-            _ic = _INTRA_CACHE.get(_ick)
-            if _ic and time.time() - _ic[0] < _INTRA_TTL:
-                bars = _ic[1]
-            else:
-                from core.services.scanner import OptionScanner
-                _tf = _tf0
-                bars = OptionScanner()._fetch_intraday_bars(sym, _tf)
-                try:
-                    _INTRA_CACHE[_ick] = (time.time(), bars)
-                    if len(_INTRA_CACHE) > 20:
-                        _INTRA_CACHE.pop(next(iter(_INTRA_CACHE)))
-                except Exception:
-                    pass
+            # LIVE WS bars first: real fyers_ws 5m/15m candles built on every
+            # tick (market hours). Fall back to provider bars only if too few.
+            bars = []
+            try:
+                from core.services.live_candle_builder import get_bars as _live_bars
+                bars = _live_bars(sym, _tf0)
+            except Exception:
+                bars = []
+            if len(bars) < 25:
+                _ic = _INTRA_CACHE.get(_ick)
+                if _ic and time.time() - _ic[0] < _INTRA_TTL:
+                    bars = _ic[1]
+                else:
+                    from core.services.scanner import OptionScanner
+                    bars = OptionScanner()._fetch_intraday_bars(sym, _tf0)
+                    try:
+                        _INTRA_CACHE[_ick] = (time.time(), bars)
+                        if len(_INTRA_CACHE) > 20:
+                            _INTRA_CACHE.pop(next(iter(_INTRA_CACHE)))
+                    except Exception:
+                        pass
         except Exception:
             bars = []
         if not bars or len(bars) < 25:
-            return None, "no fresh 15m bars (25+ chahiye)", None, 0.0
+            return None, f"no fresh {_tf0} bars (25+ chahiye)", None, 0.0
         # No forming-bar signals: CHAL RAHI candle hatao - backtest bhi sirf
         # closed (completed) bars par signal banata hai. Shared helper
         # (utils.helpers.drop_forming_bars) exact check karta hai (candle
         # sach me abhi ban rahi hai ya complete ho chuki).
         try:
             from utils.helpers import drop_forming_bars as _dfb
-            _tf_bars = str((_adv0 or {}).get("timeframe") or _tf0 or "15m")
-            bars = _dfb(bars, _tf_bars)
+            bars = _dfb(bars, _tf0)
         except Exception:
             try:
                 bars = list(bars[:-1]) if len(bars) > 26 else list(bars)
             except Exception:
                 pass
         if not bars or len(bars) < 25:
-            return None, "no fresh 15m bars (25+ chahiye)", None, 0.0
+            return None, f"no fresh {_tf0} bars (25+ chahiye)", None, 0.0
         try:
             legs = _js.loads(s.get("legs") or "[]")
         except Exception:
@@ -592,9 +653,9 @@ def _intraday_signal(sid, s, today, need_more_than=0):
         _saved_mode = str(adv.get("trade_mode") or "").lower()
         if _saved_mode not in ("intraday", "positional", "btst"):
             adv["trade_mode"] = "intraday"
-        _saved_tf = str(adv.get("timeframe") or "").lower()
-        if _saved_tf not in ("1m", "5m", "15m", "30m", "1h", "1d"):
-            adv["timeframe"] = "15m"
+        # Single-source TF: enforce the resolved timeframe on the engine too —
+        # no silent 15m downgrade that would diverge from the saved strategy.
+        adv["timeframe"] = _tf0
         try:
             risk = _js.loads(s.get("risk_management") or "{}")
         except Exception:
@@ -680,8 +741,8 @@ def _intraday_signal(sid, s, today, need_more_than=0):
         except Exception:
             pass
         if fired:
-            return fired, f"{len(fired)} leg(s) fired on 15m", _sig_strike, _sig_price
-        return None, "no 15m signal right now", None, 0.0
+            return fired, f"{len(fired)} leg(s) fired on {_tf0}", _sig_strike, _sig_price
+        return None, f"no {_tf0} signal right now", None, 0.0
     except Exception as e:
         return None, f"signal-check fail: {e}"[:120]
 
@@ -984,11 +1045,13 @@ def _entry_window_ok_for(adv: dict, note_out: list, _now=None):
         return True, ""  # fail-open (manual button par koi rok nahi)
 
 
-def place_for_strategy(sid, signal_check="daily"):
+def place_for_strategy(sid, signal_check="daily", timeframe=None):
     """Place paper trades for ONE strategy now (used by worker + save hook).
-    signal_check: 'daily' (backtest gate), 'intraday' (live 15m gate, only
-    fired legs), 'done' (caller already gated). Same open/max-day guards, so
-    Save is idempotent. Returns {placed, notes}."""
+    signal_check: 'daily' (backtest gate), 'intraday' (live bar gate on the
+    strategy's OWN timeframe — 5m/15m/etc), 'done' (caller already gated).
+    Same open/max-day guards, so Save is idempotent. Returns {placed, notes}.
+    timeframe: explicit canonical TF from the single-source resolver; when
+    omitted it is resolved from the saved strategy config."""
     placed, notes = [], []
     try:
         import json as _js
@@ -1098,7 +1161,8 @@ def place_for_strategy(sid, signal_check="daily"):
                 return {"placed": placed, "notes": [f"{s.get('name')}: {_why} - skipped"]}
         elif signal_check == "intraday":
             try:
-                _fired, _why, _sig_strike, _sig_price = _intraday_signal(sid, s, today, need_more_than=n_today_count)
+                _fired, _why, _sig_strike, _sig_price = _intraday_signal(
+                    sid, s, today, need_more_than=n_today_count, timeframe=timeframe)
             except Exception as _ge:
                 return {"placed": placed,
                         "notes": [f"{s.get('name')}: live signal-check crash - skipped ({str(_ge)[:80]})"]}
@@ -1132,10 +1196,12 @@ def live_signal_pass(min_interval=240):
         except Exception:
             return {"placed": [], "notes": ["no-strategies-table"]}
         placed, notes = [], []
-        # Parallel per-strategy live 15m signal check (intraday gate)
+        from utils.helpers import resolve_timeframe as _rt_lv
+        # Parallel per-strategy live signal check on EACH strategy's own TF.
         def _one_live(_s):
             try:
-                return place_for_strategy(_s.get("id"), signal_check="intraday")
+                _tf = _rt_lv(_s.get("advanced_options"), _s.get("timeframe"))
+                return place_for_strategy(_s.get("id"), signal_check="intraday", timeframe=_tf)
             except Exception as _e:
                 return {"placed": [], "notes": [f"live signal-check crash: {str(_e)[:100]}"]}
         try:
@@ -1152,18 +1218,19 @@ def live_signal_pass(min_interval=240):
                                 f"{len(_pl)} trade(s): " + ", ".join(str(p.get("trade_id", "")) for p in _pl[:4]))
                     else:
                         _ap_log(_s.get("id"), _s.get("name"), "live", "skipped",
-                                " | ".join(_nt[:3]) or "no 15m signal")
+                                " | ".join(_nt[:3]) or "no signal")
         except Exception:
             for s in rows or []:
                 try:
-                    r = place_for_strategy(s.get("id"), signal_check="intraday")
+                    _tf = _rt_lv(s.get("advanced_options"), s.get("timeframe"))
+                    r = place_for_strategy(s.get("id"), signal_check="intraday", timeframe=_tf)
                     _pl = r.get("placed", [])
                     placed.extend(_pl)
                     _nt = r.get("notes", []) or []
                     notes.extend(_nt[:2])
                     _ap_log(s.get("id"), s.get("name"), "live",
                             "order placed" if _pl else "skipped",
-                            (f"{len(_pl)} trade(s)" if _pl else " | ".join(_nt[:3]) or "no 15m signal"))
+                            (f"{len(_pl)} trade(s)" if _pl else " | ".join(_nt[:3]) or "no signal"))
                 except Exception as _e:
                     _ap_log(s.get("id"), s.get("name"), "live", "error", str(_e)[:120])
         return {"placed": placed, "notes": notes[:12]}
@@ -1243,6 +1310,11 @@ def dry_run_status():
 def start_background(interval_s=600):
     """Daemon thread: auto paper-trade scan every `interval_s` (default 10min,
     so a closed position re-enters intraday without manual clicks)."""
+    # Restart/redeploy recovery: restore persisted worker state first.
+    try:
+        _load_worker_state()
+    except Exception:
+        pass
     def _onescan():
         try:
             _beat("daily-worker")

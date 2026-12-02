@@ -592,6 +592,17 @@ def list_strategies():
         _live_map = {}
     for r in rows:
         import json
+        # Normalize any legacy malformed symbol on read so no UI surface ever
+        # renders BANKNIFTYCE-sell / NIFTYPE-sell. DB migration also fixes
+        # stored rows at startup (morning_rehydrate.normalize_saved_symbols).
+        try:
+            from utils.helpers import normalize_symbol as _normsym
+            _canon = _normsym(r.get("symbol"))
+            if _canon and _canon != str(r.get("symbol") or ""):
+                r["symbol_normalized_from"] = r.get("symbol")
+                r["symbol"] = _canon
+        except Exception:
+            pass
         r["indicators"] = json.loads(r.get("indicators") or "[]")
         r["legs"] = json.loads(r.get("legs") or "[]")
         r["entry_conditions"] = json.loads(r.get("entry_conditions") or "[]")

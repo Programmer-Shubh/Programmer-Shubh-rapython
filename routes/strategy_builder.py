@@ -276,6 +276,9 @@ def otm4_symbols():
 class BacktestRequest(BaseModel):
     symbol: str = "NIFTY"
     symbols: list = []
+    # First-class timeframe — single source of truth (5m / 15m / 1d). When
+    # provided it overrides advanced.timeframe; no silent fallback.
+    timeframe: Optional[str] = None
     start_date: str = "2026-08-01"
     end_date: str = "2026-08-20"
     indicators: list = []
@@ -1326,6 +1329,15 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
         # Merge frontend flat fields
         advanced_in = dict(req.advanced or {})
         risk_in = dict(req.risk or {})
+        # Per-strategy TIMEFRAME AUTHORITY: explicit req.timeframe wins, then
+        # advanced_in['timeframe']. Canonicalized once — no 15m/1d silent swap.
+        try:
+            from utils.helpers import resolve_timeframe as _rtf_core
+            advanced_in["timeframe"] = _rtf_core(
+                {"timeframe": req.timeframe or advanced_in.get("timeframe")},
+                advanced_in.get("timeframe"))
+        except Exception:
+            pass
         if req.strategy_type:
             advanced_in["trade_mode"] = str(req.strategy_type).lower()
         if req.entry_time:

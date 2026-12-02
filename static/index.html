@@ -3923,16 +3923,22 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
             // Dono jagah render karo: Dashboard + Trading Center
             const boxes=['dash-robot-saved','tc-robot-saved'].map(id=>document.getElementById(id)).filter(Boolean);
             if(!boxes.length)return;
-            try{const _rc=localStorage.getItem('robotSavedCache'); if(_rc){boxes.forEach(b=>b.innerHTML=_rc);}}catch(e){}
+            try{const _rc=localStorage.getItem('robotSavedCache_v2'); if(_rc){boxes.forEach(b=>b.innerHTML=_rc);}}catch(e){}
             const r=await A('/api/strategies/list');
             // Saari saved strategies dikhni chahiye (pehle sirf robot/naam
             // filter wali aati thi, isliye cards me 3 ON par table me 1 hi
             // row dikhti thi). Cards aur table ab same list use karte hain.
             const robots=(r.strategies||[]).slice();
             if(!robots.length){ boxes.forEach(b=>b.innerHTML='<p class="text-muted p-3 small">No saved strategies yet — click Save Strategy.</p>'); return; }
-            let h='<table class="table table-sm mb-0"><thead><tr><th>Name (User Configured)</th><th>Symbol</th><th>Order</th><th>Lots</th><th>SL/TP</th><th>Saved BT</th><th>Status</th><th>Mode</th><th title="User Defined - auto-paper worker ise use karta hai">Deploy Paper</th><th title="User Defined - platform koi tip nahi deta">Deploy Live</th><th>Action</th></tr></thead><tbody>';
+            let h='<table class="table table-sm mb-0"><thead><tr><th>Name (User Configured)</th><th>Symbol</th><th>TF</th><th>Leg / Side</th><th>Lots</th><th>SL/TP</th><th>Saved BT</th><th>Status</th><th>Mode</th><th title="User Defined - auto-paper worker ise use karta hai">Deploy Paper</th><th title="User Defined - platform koi tip nahi deta">Deploy Live</th><th>Action</th></tr></thead><tbody>';
             robots.forEach(s=>{
                 const legs=_parseJsonField(s.legs,[]); const leg=legs[0]||{}; const ord=(leg.option_type||'')+'-'+(leg.transaction||'');
+                // Normalize symbol + build leg/side badges + timeframe for display.
+                const _symNorm=(x)=>{const u=String(x||'').toUpperCase().replace(/[\s_\-]/g,'');const A=['BANKNIFTY','MIDCPNIFTY','FINNIFTY','SENSEX','BANKEX','NIFTY'];for(const k of A){if(u.indexOf(k)>=0)return k;}return String(x||'—');};
+                const dispSym=_symNorm(s.symbol);
+                const _ao2=_parseJsonField(s.advanced_options,{});
+                const dispTF=String(_ao2.timeframe||s.timeframe||'—').toLowerCase();
+                const legBadges=legs.map(l=>'<span class="badge '+((l.transaction||'').toLowerCase()==='sell'?'badge-sell':'badge-buy')+'" style="font-size:10px">'+String(l.option_type||'')+' · '+String(l.transaction||'buy').toUpperCase()+'</span>').join(' ');
                 const curLots=Math.max(1,parseInt(leg.lots)||1);
                 const rm=_parseJsonField(s.risk_management,{});
                 const lv=!!s.live_enabled;
@@ -3955,14 +3961,14 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
                 if(pe) modeH+='<span class="badge bg-success" title="Paper ON - auto-paper worker isi strategy par trade lagata hai">PAPER</span>';
                 if(lv) modeH+=(pe?' ':'')+'<span class="badge bg-danger" title="Live ON - Live Trade par REAL broker order jayega">LIVE</span>';
                 if(!pe && !lv) modeH='<span class="badge bg-secondary">OFF</span>';
-                h+=`<tr><td><strong>${s.name}</strong><span class="badge bg-light text-dark ms-1" title="Yeh strategy user ne khud configure ki hai - platform koi tip ya recommendation nahi deta">User Configured</span>${s.protected?'<span class="badge bg-info ms-1" title="Default strategy">DEFAULT</span>':''}</td><td>${s.symbol}</td><td><span class="badge ${ord.includes('SELL')?'badge-sell':'badge-buy'}">${ord}</span></td>`+
+                h+=`<tr><td><strong>${s.name}</strong><span class="badge bg-light text-dark ms-1" title="Yeh strategy user ne khud configure ki hai - platform koi tip ya recommendation nahi deta">User Configured</span>${s.protected?'<span class="badge bg-info ms-1" title="Default strategy">DEFAULT</span>':''}</td><td>${dispSym}${dispSym!==s.symbol?' <span class="badge bg-warning text-dark" style="font-size:9px" title="'+(s.symbol||'')+'">normalized</span>':''}</td><td><span class="badge bg-info text-dark" title="Strategy ka apna timeframe - auto-paper worker isi par signal check karta hai">${dispTF}</span></td><td style="white-space:normal">${legBadges||'<span class="text-muted small">—</span>'}</td>`+
 `<td><div class="d-flex align-items-center" style="gap:4px"><button class="btn btn-sm btn-outline-secondary px-2" title="Lot ghatayen" onclick="stratLots(${s.id},${curLots-1})">−</button><strong class="mx-1">${curLots}</strong><button class="btn btn-sm btn-outline-secondary px-2" title="Lot badhayen" onclick="stratLots(${s.id},${curLots+1})">+</button></div><small class="sl-qty-hint text-muted" data-sid="${s.id}" data-lots="${curLots}" style="font-size:10px">qty: …</small></td>`+
 `<td><div class="small"><strong>SL</strong> ${(rm.daily_stop_loss_pct?rm.daily_stop_loss_pct+'%':((rm.sl_unit==='pt')?((rm.daily_stop_loss||'-')+' pts'):('₹'+(rm.daily_stop_loss||'-'))))} / <strong>TP</strong> ${(rm.daily_take_profit_pct?rm.daily_take_profit_pct+'%':((rm.tp_unit==='pt')?((rm.daily_take_profit||'-')+' pts'):('₹'+(rm.daily_take_profit||'-'))))}</div><button class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:11px" onclick="stratEditSltp(${s.id})" title="Is strategy ka SL/TP edit karo - agla paper/live order inhi DB values ko use karega">✏ Edit SL/TP</button></td><td class="small">${btH}</td><td><span class="badge ${(s.expired===true||s.display_status==='expired')?'badge-expired':s.status==='active'?'badge-active':'badge-draft'}">${(s.expired===true||s.display_status==='expired')?'expired':(s.status||'active')}</span>${(s.expired===true||s.display_status==='expired')?' <button class="btn btn-sm btn-outline-warning py-0 px-1 ms-1" style="font-size:11px" onclick="stratRenew('+s.id+',this)" title="Expiry renew karo - next weekly expiry par shift karke status active karo (auto-paper worker dobara trade laga sakta hai)">↻ Renew</button>':''}</td><td>${modeH}${halt?'<span class="badge bg-warning ms-1" title="'+String(halt).replace(/"/g,'&quot;')+'">LIVE HALTED</span>':''}</td>`+
 `<td><button class="btn btn-sm ${(pe?'btn-success':'btn-outline-secondary')}" title="Deploy to Paper (User Defined) - auto-paper worker isi strategy par user ke config par trade lagata hai; OFF = naya auto/paper trade band" onclick="stratPaperToggle(${s.id},${!pe})">${pe?'Paper ON':'Paper OFF'}</button></td>`+
 `<td><button class="btn btn-sm ${(lv?'btn-success':'btn-outline-secondary')}" title="Deploy to Live (User Defined) - platform koi tip nahi deta; real order user ke apne ON/OFF se" onclick="stratLiveToggle(${s.id},${!lv})">${lv?'Live ON':'Live OFF'}</button></td>`+
 `<td style="white-space:nowrap"><span class="badge bg-light text-dark me-1" title="Executed-data log - user ke apne configured strategy ka replay, koi tipped call nahi">User Log</span>${onH}<button class="btn btn-sm btn-outline-primary" onclick="backtestFromRobot(${s.id},false,this)">Backtest</button> <button class="btn btn-sm btn-success" onclick="backtestFromRobot(${s.id},true,this)" title="Fresh run + result ko strategy me save karo (Saved BT pill, cards, Trade History update)">BT &amp; Save</button> <button class="btn btn-sm btn-outline-secondary" onclick="stratHistory(${s.id},'${(s.name||'').replace(/'/g,'')}')">History</button> <button class="btn btn-sm btn-outline-info" onclick="stratDetail(${s.id},'${s.name||''}')">Paper Detail</button> <button class="btn btn-sm btn-outline-primary" onclick="editStrat(${s.id})" title="Saved strategy edit karo">Edit</button> <button class="btn btn-sm btn-outline-dark" onclick="delRobotSaved(${s.id})">Delete</button></td></tr>`;
             });
-            h+='</tbody></table>'; boxes.forEach(b=>b.innerHTML=h);try{localStorage.setItem('robotSavedCache',h);}catch(e){}
+            h+='</tbody></table>'; boxes.forEach(b=>b.innerHTML=h);try{localStorage.setItem('robotSavedCache_v2',h);}catch(e){}
             // Lots qty hint: lots x official lot-size (symbol wise ek hi fetch) — class-based, table 2 jagah hai
             try{
                 const syms={}; robots.forEach(s=>{syms[(s.symbol||'').toUpperCase()]=syms[(s.symbol||'').toUpperCase()]||[];syms[s.symbol.toUpperCase()].push(s.id);});
@@ -3973,7 +3979,7 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
         }catch(e){
             // API fail (429/5xx) par purana cache dikhao — "Failed to load"
             // message har 5 min me dikna band. Cache bhi na ho to hi error.
-            let _cached=null;try{_cached=localStorage.getItem('robotSavedCache');}catch(_){}
+            let _cached=null;try{_cached=localStorage.getItem('robotSavedCache_v2');}catch(_){}
             ['dash-robot-saved','tc-robot-saved'].forEach(id=>{const el=document.getElementById(id);if(el)el.innerHTML=_cached?_cached:'<p class="text-muted p-2 small">Saved strategies abhi load nahi ho paaye (server busy). Kuch der baad Refresh dabao.</p>';});
             try{loadApWorker();}catch(_){}
             console.error(e);
@@ -4434,8 +4440,13 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
     setTimeout(renderQInstruments, 800);
     addCondition();
     loadDash();
+    // Saved strategies turant dikhein — pehle sirf Refresh click par aate the.
+    try{loadRobotSaved();}catch(e){}
     try{loadApWorker();}catch(e){}   // "checking..." Replace turant at boot
     try{setInterval(()=>{if(!document.hidden)loadApWorker();}, 60000);}catch(e){}
+    // Saved strategies ko zinda rakhne ke liye 3-min refresh (cold-start/DB
+    // warm-up ke baad bhi table khali na rahe).
+    try{setInterval(()=>{if(!document.hidden)try{loadRobotSaved();}catch(e){}},180000);}catch(e){}
     // Recent Trades / Strategy-wise P&L ko zinda rakhne ke liye 2-min refresh
     // (mobile par 10 min baad section gayab hone ki bug yahi thi — ab har 2 min
     // me fresh data + stale fallback). Sirf tab visible + dashboard page par.
@@ -4576,6 +4587,7 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
                 // Mobile: screen/tab wapas aane par Recent Trades turant repaint
                 // (10 min baad cache expire + API fail se section khali na rahe).
                 if(typeof loadDashHistory==='function') loadDashHistory();
+                if(typeof loadRobotSaved==='function') loadRobotSaved();
                 if(!_dashWS || _dashWS.readyState!==1){ _dashWSRetry=0; connectDashWS(); }
             } }catch(e){}
         });

@@ -518,6 +518,13 @@ def _on_message(message):
                         "source": "fyers_ws"})
                 except Exception:
                     pass
+                # Live 5m/15m candle builder from WS ticks — real-time bars for
+                # the strategy's own timeframe (no Yahoo lag). Non-blocking.
+                try:
+                    from core.services.live_candle_builder import on_tick as _bar_tick
+                    _bar_tick(_idx_name, float(v))
+                except Exception:
+                    pass
             # REAL option tick recording (user rule 24-11): har WS tick ka
             # option LTP option_ticks table me store karo - backtest real tick
             # data par chal sake. Non-option symbols ignore hote hain.

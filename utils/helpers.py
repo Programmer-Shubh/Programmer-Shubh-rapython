@@ -207,9 +207,42 @@ _SYMBOL_ALIASES = (
     ("BANKNIFTY", "BANKNIFTY"), ("BANK NIFTY", "BANKNIFTY"), ("NIFTY BANK", "BANKNIFTY"),
     ("MIDCPNIFTY", "MIDCPNIFTY"), ("MIDCAP NIFTY", "MIDCPNIFTY"), ("MID CP NIFTY", "MIDCPNIFTY"),
     ("FINNIFTY", "FINNIFTY"), ("NIFTY FIN", "FINNIFTY"), ("FIN NIFTY", "FINNIFTY"),
-    ("SENSEX", "SENSEX"), ("BSE SENSEX", "SENSEX"),
+    ("SENSEX", "SENSEX"), ("BSE SENSEX", "SENSEX"), ("BANKEX", "BANKEX"),
     ("NIFTY 50", "NIFTY"), ("NIFTY50", "NIFTY"), ("NIFTY", "NIFTY"),
 )
+
+# Canonical timeframes — single source of truth. 'daily' -> '1d'.
+CANONICAL_TIMEFRAMES = ("1m", "5m", "15m", "30m", "1h", "1d")
+_INTRADAY_TFS = ("1m", "5m", "15m", "30m", "1h")
+
+
+def resolve_timeframe(advanced_options=None, row_timeframe="", default="5m"):
+    """Single source of truth for a saved strategy's timeframe.
+
+    Prefer advanced_options.timeframe, then the row-level `timeframe` column,
+    canonicalize 'daily'/'D' -> '1d', and validate. NEVER silently forces a
+    different timeframe — returns the canonical value or the given default
+    only when BOTH sources are missing/invalid.
+    """
+    import json as _js2
+    adv = advanced_options
+    if isinstance(adv, str):
+        try:
+            adv = _js2.loads(adv or "{}")
+        except Exception:
+            adv = {}
+    if not isinstance(adv, dict):
+        adv = {}
+    raw = str(adv.get("timeframe") or row_timeframe or "").strip().lower()
+    if raw in ("daily", "d", "1day", "1d"):
+        return "1d"
+    if raw in _INTRADAY_TFS or raw == "1d":
+        return raw
+    return str(default or "5m").lower()
+
+
+def is_intraday_timeframe(tf):
+    return str(tf or "").strip().lower() in _INTRADAY_TFS
 
 
 def normalize_symbol(text):
@@ -237,7 +270,37 @@ def normalize_symbol(text):
         return tok
     if tok in FNO_STOCKS:
         return tok
+    # Glued stock + CE/PE + side (e.g. RELIANCECE-sell, TATASTEELCE-buy):
+    # strip trailing CE/PE and BUY/SELL then match stock by prefix.
+    _base = _re.sub(r"(CE|PE)(BUY|SELL)?$", "", tok)
+    _base = _re.sub(r"(BUY|SELL)$", "", _base)
+    for _stk in FNO_STOCKS:
+        if _base == _stk or (_base.startswith(_stk) and len(_base) <= len(_stk) + 2):
+            return _stk
     return ""
+
+
+def parse_symbol_legs(text):
+    """Normalize a malformed concatenated symbol into structured metadata.
+
+    'BANKNIFTYCE-sell' -> {'symbol':'BANKNIFTY','option_type':'CE','side':'sell'}
+    'NIFTYPE-sell'     -> {'symbol':'NIFTY','option_type':'PE','side':'sell'}
+    'SENSEXCE-buy'     -> {'symbol':'SENSEX','option_type':'CE','side':'buy'}
+    Unknown underlying -> symbol='' (leg fields still extracted if present).
+    """
+    import re as _re
+    u = str(text or "").strip().upper().replace(" ", "").replace("_", "").replace("-", "")
+    side = ""
+    if u.endswith("SELL"):
+        side = "sell"; u = u[:-4]
+    elif u.endswith("BUY"):
+        side = "buy"; u = u[:-3]
+    opt = ""
+    if u.endswith("CE"):
+        opt = "CE"
+    elif u.endswith("PE"):
+        opt = "PE"
+    return {"symbol": normalize_symbol(text), "option_type": opt, "side": side}
 
 # Canonical NSE F&O stock list (options exist ONLY on these + indices).
 # ETFs like GOLDBEES/SILVERBEES have NO options - option backtests/orders
