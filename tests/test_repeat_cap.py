@@ -61,7 +61,7 @@ def test_repeat_allowed_until_cap(monkeypatch):
         monkeypatch.setattr(ap, "_today_signal", lambda a, b, c, need_more_than=0: (True, "t"))
         monkeypatch.setattr(
             ap, "_execute_legs",
-            lambda s, legs, db, tm, today: (calls.append(1) or ([{"trade_id": 1}], [])))
+            lambda s, legs, db, tm, today, **kw: (calls.append(1) or ([{"trade_id": 1}], [])))
         out = ap.place_for_strategy(sid, signal_check="daily")
         assert calls, f"repeat entry blocked with 1/5 used: {out}"
         assert len(out.get("placed", [])) == 1
@@ -83,7 +83,7 @@ def test_explicit_cap_blocks_at_limit(monkeypatch):
         monkeypatch.setattr(ap, "_today_signal", lambda a, b, c, need_more_than=0: (True, "t"))
         monkeypatch.setattr(
             ap, "_execute_legs",
-            lambda s, legs, db, tm, today: (calls.append(1) or ([{"trade_id": 1}], [])))
+            lambda s, legs, db, tm, today, **kw: (calls.append(1) or ([{"trade_id": 1}], [])))
         out = ap.place_for_strategy(sid, signal_check="daily")
         assert not calls, f"cap of 5 ignored after 5 closed today: {out}"
         assert any("max_trades_per_day" in str(n) for n in out.get("notes", [])), out
@@ -105,7 +105,7 @@ def test_no_daily_cap_blocks_at_any_count(monkeypatch):
         monkeypatch.setattr(ap, "_today_signal", lambda a, b, c, need_more_than=0: (True, "t"))
         monkeypatch.setattr(
             ap, "_execute_legs",
-            lambda s, legs, db, tm, today: (calls.append(1) or ([{"trade_id": 1}], [])))
+            lambda s, legs, db, tm, today, **kw: (calls.append(1) or ([{"trade_id": 1}], [])))
         out = ap.place_for_strategy(sid, signal_check="daily")
         assert calls, f"daily cap still blocking after 50 trades: {out}"
         assert len(out.get("placed", [])) == 1
@@ -132,7 +132,7 @@ def test_open_position_blocks(monkeypatch):
         monkeypatch.setattr(ap, "_today_signal", lambda a, b, c, need_more_than=0: (True, "t"))
         monkeypatch.setattr(
             ap, "_execute_legs",
-            lambda s, legs, db, tm, today: (calls.append(1) or ([{"trade_id": 1}], [])))
+            lambda s, legs, db, tm, today, **kw: (calls.append(1) or ([{"trade_id": 1}], [])))
         out = ap.place_for_strategy(sid, signal_check="daily")
         assert not calls, f"entered over open position: {out}"
     finally:

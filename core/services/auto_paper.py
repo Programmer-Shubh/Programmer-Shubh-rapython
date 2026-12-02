@@ -284,12 +284,36 @@ def _load_conds(s, key):
         return []
 
 
+def _norm4(res):
+    """Normalize a signal result to a 4-tuple (fired, note, strike, price).
+
+    Defensive: a signal helper (or a mock/stub) that returns fewer than 4
+    values must NOT crash `place_for_strategy` with
+    `not enough values to unpack (expected 4, got 2)` - that silently
+    blocks every paper order. Pad missing strike/price with None/0.0."""
+    if isinstance(res, tuple):
+        vals = list(res)
+    elif isinstance(res, list):
+        vals = list(res)
+    else:
+        vals = [res]
+    fired = vals[0] if len(vals) > 0 else None
+    note = vals[1] if len(vals) > 1 else ""
+    strike = vals[2] if len(vals) > 2 else None
+    try:
+        price = float(vals[3]) if len(vals) > 3 and vals[3] is not None else 0.0
+    except Exception:
+        price = 0.0
+    return fired, note, strike, price
+
+
 def _today_signal(sid, s, today, need_more_than=0):
     """True if the strategy's own indicators fire an entry dated TODAY on
     REAL history (backtest engine, same legs/config). Guards:
     - needs 30+ real DB bars (never signals on synthetic fallback);
     - 180s cap (worker must not hang).
-    Returns (fires: bool, note: str)."""
+    Returns (fires: bool, note: str, strike, price) - always a 4-tuple,
+    matching the caller's unpack; error paths included."""
     try:
         import json as _js
         import concurrent.futures as _cf
@@ -462,10 +486,10 @@ def _today_signal(sid, s, today, need_more_than=0):
                                              f"(parity: entry backtest ke time par hi)")
             except Exception:
                 pass
-                _st = _today_tl[int(need_more_than)]
-                _sk, _sp = _paper_pick(_st)
-                return _sig_store(True, f"aaj ka signal #{int(need_more_than) + 1} mila "
-                                    f"(backtest me {_n_bt_today})", _sk, _sp)
+            _st = _today_tl[int(need_more_than)]
+            _sk, _sp = _paper_pick(_st)
+            return _sig_store(True, f"aaj ka signal #{int(need_more_than) + 1} mila "
+                                f"(backtest me {_n_bt_today})", _sk, _sp)
         # Lookback fallback: aaj ka signal na ho par pichhle N din me asli
         # signal bana ho AUR us par ab tak koi paper entry na hui ho to lagao
         # (trend-follow, once-per-signal - roz dobara nahi). N =
@@ -514,7 +538,7 @@ def _today_signal(sid, s, today, need_more_than=0):
             pass
         return _sig_store(False, "aaj koi signal nahi", None, 0.0)
     except Exception as e:
-        return False, f"signal-check fail: {e}"[:120]
+        return False, f"signal-check fail: {e}"[:120], None, 0.0
 
 
 def _legs_for_backtest_trade(t, legs):
@@ -674,6 +698,14 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
         def _run():
             from core.services.backtest_engine import BacktestEngine
             eng = BacktestEngine(is_live=False)
+            # Paper signal check on TODAY's live bars: no same-day bhavcopy
+            # print exists, so allow a REAL live chain/broker LTP to price the
+            # entry (never a synthetic BS premium). Backtests don't set this.
+            eng._allow_live_premium = True
+            try:
+                eng.bt_expiry = str((adv or {}).get("expiry_date") or "")
+            except Exception:
+                pass
             return eng.run(bars[-120:], sym, today, today,
                            inds if isinstance(inds, list) else [],
                            ent_c, ext_c, legs if isinstance(legs, list) else [],
@@ -684,7 +716,7 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
             try:
                 res = _ex.submit(_run).result(timeout=120)
             except Exception as e:
-                return None, f"engine timeout/fail: {e}"[:100]
+                return None, (f"engine timeout/fail: {e}"[:100]), None, 0.0
         try:
             # CRITICAL FIX (24-11): purana path `metrics.trade_list` hamesha
             # KHALI tha - _final_res (routes/strategy_builder.py) metrics ko
@@ -704,7 +736,7 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
             if int(need_more_than or 0) > 0:
                 if len(_today_tl) <= int(need_more_than or 0):
                     return None, (f"aaj backtest me sirf {len(_today_tl)} signal the, "
-                                  f"{int(need_more_than)} already paper-traded")
+                                  f"{int(need_more_than)} already paper-traded"), None, 0.0
                 try:
                     _times = sorted(str(t.get("entry_time") or "")[:5] for t in _today_tl
                                     if str(t.get("entry_time") or "").strip())
@@ -712,7 +744,7 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
                     import datetime as _dt4
                     _now_ist = (_dt4.datetime.utcnow() + _dt4.timedelta(hours=5, minutes=30)).strftime("%H:%M")
                     if _nxt and _now_ist < _nxt:
-                        return None, f"agla backtest signal {_nxt} par hai - abhi skip"
+                        return None, f"agla backtest signal {_nxt} par hai - abhi skip", None, 0.0
                 except Exception:
                     pass
             _ordered = sorted(_today_tl, key=lambda x: str(x.get("entry_time") or ""))
@@ -744,7 +776,7 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
             return fired, f"{len(fired)} leg(s) fired on {_tf0}", _sig_strike, _sig_price
         return None, f"no {_tf0} signal right now", None, 0.0
     except Exception as e:
-        return None, f"signal-check fail: {e}"[:120]
+        return None, (f"signal-check fail: {e}"[:120]), None, 0.0
 
 
 def _execute_legs(s, legs, db, tm, today, force_paper=False,
@@ -1153,7 +1185,8 @@ def place_for_strategy(sid, signal_check="daily", timeframe=None):
         _sig_price = 0.0
         if signal_check == "daily":
             try:
-                _fires, _why, _sig_strike, _sig_price = _today_signal(sid, s, today, need_more_than=n_today_count)
+                _fires, _why, _sig_strike, _sig_price = _norm4(
+                    _today_signal(sid, s, today, need_more_than=n_today_count))
             except Exception as _ge:
                 return {"placed": placed,
                         "notes": [f"{s.get('name')}: signal-check crash - skipped ({str(_ge)[:80]})"]}
@@ -1161,8 +1194,8 @@ def place_for_strategy(sid, signal_check="daily", timeframe=None):
                 return {"placed": placed, "notes": [f"{s.get('name')}: {_why} - skipped"]}
         elif signal_check == "intraday":
             try:
-                _fired, _why, _sig_strike, _sig_price = _intraday_signal(
-                    sid, s, today, need_more_than=n_today_count, timeframe=timeframe)
+                _fired, _why, _sig_strike, _sig_price = _norm4(_intraday_signal(
+                    sid, s, today, need_more_than=n_today_count, timeframe=timeframe))
             except Exception as _ge:
                 return {"placed": placed,
                         "notes": [f"{s.get('name')}: live signal-check crash - skipped ({str(_ge)[:80]})"]}

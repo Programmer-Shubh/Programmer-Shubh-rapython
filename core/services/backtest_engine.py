@@ -3523,11 +3523,20 @@ class BacktestEngine:
                 if len(self._intraday_prem_cache) > 20000:
                     self._intraday_prem_cache.clear()
             return float(val)
-        # Real LTP from live market - only in live mode
-        if self.is_live:
+        # Real LTP from live market - in live mode OR when the paper-worker
+        # explicitly allows live pricing (signal check on TODAY's bars has no
+        # same-day bhavcopy print — a real broker/chain LTP is honest, not a
+        # fabricated BS premium). Backtests never set this flag, so they stay
+        # strictly historical.
+        if self.is_live or bool(getattr(self, "_allow_live_premium", False)):
             try:
-                from core.services.live_market_data import LiveMarketData
-                live = LiveMarketData().get_option_ltp(self.bt_symbol, strike, option_type, getattr(self, 'bt_expiry', '') or '')
+                from core.services.contract_pricer import get_contract_ltps
+                _exp = str(getattr(self, "bt_expiry", "") or "")[:10]
+                _px = get_contract_ltps(self.bt_symbol, [(float(strike), str(option_type).upper())], _exp)
+                live = _px.get((float(strike), str(option_type).upper()))
+                if not live:
+                    from core.services.live_market_data import LiveMarketData
+                    live = LiveMarketData().get_option_ltp(self.bt_symbol, strike, option_type, _exp)
                 if live and float(live) > 0:
                     val = float(live)
                     self.premium_cache[key] = val
