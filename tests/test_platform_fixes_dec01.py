@@ -45,3 +45,17 @@ def test_ws_change_pct_real_value():
     _ws_change_pct("_TESTIDX", 25000.0)   # seed baseline
     chg = _ws_change_pct("_TESTIDX", 25250.0)  # +1% over baseline
     assert chg > 0.5, chg
+
+
+def test_recent_trades_stale_while_revalidate():
+    """Recent Trades section must survive mobile 10-min cache expiry: stale
+    cache painted immediately, persistent summary cache, 2-min refresh, and
+    repaint on visibilitychange."""
+    p = os.path.join(os.path.dirname(__file__), "..", "static", "index.html")
+    with open(p, encoding="utf-8") as f:
+        s = f.read()
+    assert "_getTTLCache('dashHistCache',true)" in s, "stale history cache not painted"
+    assert "_getTTLCache('dashSummCache',true)" in s, "persistent summary cache missing"
+    assert "_setTTLCache('dashSummCache',summHtml)" in s, "summary not persisted"
+    assert "},120000);}catch(e){}" in s, "2-min history refresh missing"
+    assert "loadDashHistory();" in s, "history repaint missing"

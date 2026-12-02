@@ -843,7 +843,7 @@
     // blank" wali problem fix - server fresh/empty render kare ga, purani paint
     // sirf errors/timeouts par dikhegi.
     function _setTTLCache(k,v){try{localStorage.setItem(k,JSON.stringify({v,ts:Date.now()}));}catch(e){}}
-    function _getTTLCache(k){try{const j=JSON.parse(localStorage.getItem(k)||'null');if(j&&j.ts&&Date.now()-j.ts<600000)return j.v;}catch(e){}return null;}
+    function _getTTLCache(k,allowStale){try{const j=JSON.parse(localStorage.getItem(k)||'null');if(j&&j.ts&&(allowStale||Date.now()-j.ts<600000))return j.v;}catch(e){}return null;}
     function showToast(msg, type='danger'){ let c=document.getElementById('toast-container'); if(!c){ c=document.createElement('div'); c.id='toast-container'; c.style.cssText='position:fixed;top:16px;right:16px;z-index:9999;display:flex;flex-direction:column;gap:8px'; document.body.appendChild(c); } const t=document.createElement('div'); t.className='alert alert-'+type+' py-2 px-3 small'; t.style.cssText='min-width:280px;box-shadow:0 4px 12px rgba(0,0,0,0.15)'; t.innerHTML=msg+' <button class="btn-close ms-2" onclick="this.parentElement.remove()"></button>'; c.appendChild(t); setTimeout(()=>t.remove(), 6000); }
 
     const F=n=>n>=0?'₹'+n.toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2}):'-₹'+Math.abs(n).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2});
@@ -1403,9 +1403,25 @@
         if(/bad_tick/.test(s))return 'Bad Tick Fix';
         if(s==='manual')return 'Manual Exit';
         return s? s.replace(/_/g,' ') : 'Closed';}
-    async function loadDashHistory(){try{const _hc=_getTTLCache('dashHistCache'); if(_hc){const _el=document.getElementById('dash-hist'); if(_el && !_el.innerHTML.trim()) _el.innerHTML=_hc;} const c=await A('/api/dashboard/trade-history/fast');const _ch=(c.trades||[]).filter(t=>otmPass(t.otm_pct));const _hidH=(c.trades||[]).length-_ch.length;
-        // Strategy-wise summary section
+    async function loadDashHistory(){try{
+        // STALE-WHILE-REVALIDATE: purana cache (10 min se zyada purana bhi)
+        // turant paint karo — mobile par tab suspend/refresh ke baad API fail
+        // (429) hone par section khali na reh jaye. Fresh data aate hi replace.
+        const _hc=_getTTLCache('dashHistCache',true);
+        const _histEl=document.getElementById('dash-hist');
+        if(_hc && _histEl && !_histEl.innerHTML.trim()) _histEl.innerHTML=_hc;
+        let c;
+        try{ c=await A('/api/dashboard/trade-history/fast'); }
+        catch(_e){
+            // API fail par stale cache dobara paint karo (section gayab na ho)
+            if(_hc && _histEl && !_histEl.innerHTML.trim()) _histEl.innerHTML=_hc;
+            return;
+        }
+        const _ch=(c.trades||[]).filter(t=>otmPass(t.otm_pct));const _hidH=(c.trades||[]).length-_ch.length;
+        // Strategy-wise summary section. Persistent cache (no TTL cutoff) —
+        // API momentarily empty par bhi summary gayab na ho (mobile bug).
         let summHtml='';
+        const _summCache=_getTTLCache('dashSummCache',true);
         if(c.strategy_summary&&c.strategy_summary.length){
             summHtml='<div class="card mb-3"><div class="card-header bg-light"><strong>Strategy-wise Profit/Loss</strong> <span class="float-end text-muted small">Date-wise trades per saved strategy</span></div><div class="card-body p-2"><table class="table table-sm table-bordered"><thead><tr><th>Strategy</th><th>Trades</th><th>Profit</th><th>Loss</th><th>Win %</th><th>Total P&L</th><th title="Saved backtest (same strategy config) ka win rate - paper ke saath compare karne ke liye">BT Win %</th><th title="Saved backtest ka net PnL">BT P&L</th><th title="Paper net P&L minus Backtest net P&L (₹) — negative = paper backtest se kam">Paper-BT Δ (₹)</th></tr></thead><tbody>';
             c.strategy_summary.forEach(s=>{
@@ -1417,13 +1433,16 @@
                 summHtml+=`<tr><td>${s.strategy_name}</td><td>${s.total_trades}</td><td class="text-success">${s.winning_trades}</td><td class="text-danger">${s.losing_trades}</td><td>${s.win_rate}%</td><td class="${pnlCls}">${F(s.total_pnl||0)}</td><td>${_btWr!=null?(_btWr+'%'):'-'}</td><td class="${(_btPnl!=null&&_btPnl>=0)?'text-success':'text-danger'}">${_btPnl!=null?F(_btPnl):'-'}</td><td class="${(_dlt==null)?'text-muted':(_dlt>=0?'text-success':'text-danger')}" title="Paper ₹${Number(s.total_pnl||0).toFixed(2)} − BT ₹${(_btPnl!=null?_btPnl.toFixed(2):'-')}">${_dlt!=null?((_dlt>0?'+':_dlt<0?'-':'')+'₹'+Math.abs(_dlt).toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2})):'-'}</td></tr>`;
             });
             summHtml+='</tbody></table></div></div>';
+            _setTTLCache('dashSummCache',summHtml);   // persist for stale fallback
+        } else if(_summCache){
+            summHtml=_summCache;   // API ne summary na bheje to purani dikhao
         }
         if(_ch.length){let h=summHtml+'<table><tr><th>Entry Date</th><th>Entry Time</th><th>Signal Time</th><th>Exit Date</th><th>Exit Time</th><th>Strategy</th><th>Symbol</th><th>Type</th><th>Strike</th><th>Expiry</th><th>Entry</th><th>Exit</th><th>SL Amt</th><th>TP Amt</th><th>OTM</th><th>P&L</th><th>Exit Reason</th><th>Action</th></tr>';_ch.forEach(t=>{const ed=t.entry_date||t.date, ex=t.exit_date||'-';const typeBadge=t.transaction_type? B(t.transaction_type+' '+t.option_type, t.transaction_type==='BUY'?'buy':'sell') : B(t.option_type,t.option_type==='CE'?'ce':'pe');const strat=t.strategy_name||'—';const slAmt=t.stop_loss||0;const tpAmt=t.target||0;const exitReason=t.exit_reason||t.status||'—';const sigTime=t.signal_time||'—';h+=`<tr><td>${ed}</td><td class="text-muted small">${t.entry_time||'-'}</td><td class="text-muted small">${sigTime}</td><td>${ex}</td><td class="text-muted small">${t.exit_time||'-'}</td><td class="text-muted small">${strat}</td><td>${t.symbol}</td><td>${typeBadge}</td><td>${t.strike}</td><td>${t.expiry_date||'-'}</td><td>₹${t.entry.toFixed(2)}</td><td>₹${t.exit.toFixed(2)}</td><td class="text-muted small">${t.sl_unit==='pct'?slAmt+'%':(t.sl_unit==='pt'?slAmt+' pts':'₹'+slAmt)}</td><td class="text-muted small">${t.tp_unit==='pct'?tpAmt+'%':(t.tp_unit==='pt'?tpAmt+' pts':'₹'+tpAmt)}</td><td>${otmBadge(t.otm_pct)}</td><td class="${C(t.pnl)}">${t.pnl_formatted}</td><td class="text-muted small" title="${exitReason}">${exitReason}</td><td><button class="btn btn-sm btn-danger" onclick="deleteTrade(${t.id})">Delete</button></td></tr>`;});h+='</table>'+(_hidH>0?'<div class="small text-danger mt-1">⚠ '+_hidH+' trade(s) hidden — OTM % cap ('+otmVal()+'%) se bahar</div>':'');document.getElementById('dash-hist').innerHTML=h;_setTTLCache('dashHistCache',h)}else{document.getElementById('dash-hist').innerHTML=(summHtml||'')+'<div class="text-center p-4"><i class="bi bi-journal-text" style="font-size:24px;color:#adb5bd"></i><p class="text-muted small mt-2 mb-0">No trade history yet'+(((_hidH||0)>0)?' ('+_hidH+' hidden — OTM cap)':'')+'</p><small class="text-muted">Completed trades will be listed here</small></div>';};}catch(e){}}
     async function closeTrade(id,price){if(!confirm('Close #'+id+'?'))return;await P('/api/trades/close',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({trade_id:id,exit_price:price,date:new Date().toISOString().split('T')[0]})});_lastOpenTrdHTML=null;loadDash();loadTrades();try{loadDashHistory();}catch(e){}}
     async function editTradeSLTP(id,sl,tp){const nsl=prompt('Stop Loss (₹) - default 1500:',sl||1500);if(nsl===null||nsl==='')return;const ntp=prompt('Target (₹) - default 3000:',tp||3000);if(ntp===null||ntp==='')return;const r=await P('/api/trades/update-sltp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({trade_id:id,stop_loss:parseFloat(nsl),target:parseFloat(ntp)})});if(r.error)alert('Error: '+r.error);else{alert('Trade #'+id+' SL ₹'+nsl+' / TP ₹'+ntp+' saved — auto-monitor har 5 min me check karega');loadDashPositions();}}
     // Delete ke baad saari TTL caches clear karo — warna delete kiya hua trade
     // cache se wapas aa jata hai ("delete karne ke baad dubara dikha raha").
-    function _clearTradeCaches(){try{['dashHistCache','dashPosCache','dashCache','dashHistCacheV2','tradeHistCache'].forEach(k=>localStorage.removeItem(k));}catch(e){}try{_lastOpenTrdHTML=null;}catch(e){}}
+    function _clearTradeCaches(){try{['dashHistCache','dashPosCache','dashCache','dashHistCacheV2','tradeHistCache','dashSummCache'].forEach(k=>localStorage.removeItem(k));}catch(e){}try{_lastOpenTrdHTML=null;}catch(e){}}
     async function deleteTrade(id){if(!confirm('Delete trade #'+id+'? This cannot be undone.'))return;let r;try{r=await P('/api/trades/'+id,{method:'DELETE'});}catch(e){alert('Delete error: '+e.message);return;}if(!r.error){_clearTradeCaches();loadTrades();try{loadDashPositions();}catch(e){}try{loadDashHistory();}catch(e){}}else alert('Error: '+r.error);}
     async function deleteBtTrade(id){
         // BT rows are synthetic: id = -(1000000 + strategy_id*10000 + index).
@@ -4417,6 +4436,15 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
     loadDash();
     try{loadApWorker();}catch(e){}   // "checking..." Replace turant at boot
     try{setInterval(()=>{if(!document.hidden)loadApWorker();}, 60000);}catch(e){}
+    // Recent Trades / Strategy-wise P&L ko zinda rakhne ke liye 2-min refresh
+    // (mobile par 10 min baad section gayab hone ki bug yahi thi — ab har 2 min
+    // me fresh data + stale fallback). Sirf tab visible + dashboard page par.
+    try{setInterval(()=>{try{
+        if(document.hidden) return;
+        const pg=document.getElementById('pg-dashboard');
+        if(!pg||pg.classList.contains('hidden')) return;
+        if(typeof loadDashHistory==='function') loadDashHistory();
+    }catch(e){}},120000);}catch(e){}
     loadStrategySymbols();
     // Broker auto-connect site-load par hi (Broker page click ki zarurat nahi) +
     // status har 5-min par refresh (sirf jab tab visible ho).
@@ -4544,7 +4572,12 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
     // Reconnect instantly when the tab returns or the network comes back.
     try{
         document.addEventListener('visibilitychange',()=>{
-            try{ if(!document.hidden && (!_dashWS || _dashWS.readyState!==1)){ _dashWSRetry=0; connectDashWS(); } }catch(e){}
+            try{ if(!document.hidden){
+                // Mobile: screen/tab wapas aane par Recent Trades turant repaint
+                // (10 min baad cache expire + API fail se section khali na rahe).
+                if(typeof loadDashHistory==='function') loadDashHistory();
+                if(!_dashWS || _dashWS.readyState!==1){ _dashWSRetry=0; connectDashWS(); }
+            } }catch(e){}
         });
         window.addEventListener('online',()=>{
             try{ _dashWSRetry=0; connectDashWS(); }catch(e){}
