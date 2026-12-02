@@ -1213,12 +1213,15 @@ def live_signal_pass(min_interval=240):
                     placed.extend(_pl)
                     _nt = r.get("notes", []) or []
                     notes.extend(_nt[:2])
+                    _tf_s = _rt_lv(_s.get("advanced_options"), _s.get("timeframe"))
                     if _pl:
+                        _ord = [{"order_id": str(p.get("trade_id", "")), "symbol": str(_s.get("symbol") or ""),
+                                 "qty": p.get("qty", 1), "price": p.get("entry", 0)} for p in _pl[:4]]
                         _ap_log(_s.get("id"), _s.get("name"), "live", "order placed",
-                                f"{len(_pl)} trade(s): " + ", ".join(str(p.get("trade_id", "")) for p in _pl[:4]))
+                                f"{len(_pl)} trade(s)", timeframe=_tf_s, order=_ord)
                     else:
                         _ap_log(_s.get("id"), _s.get("name"), "live", "skipped",
-                                " | ".join(_nt[:3]) or "no signal")
+                                " | ".join(_nt[:3]) or "no signal", timeframe=_tf_s)
         except Exception:
             for s in rows or []:
                 try:
