@@ -243,8 +243,8 @@ class BacktestEngine:
         #    0            -> legacy explicit "zero trades" (tests / diagnostics)
         #   >0            -> explicit simulation cap
         try:
-            _mt_raw = risk_management.get("max_trades_per_day", -1)
-            max_trades_day = -1 if _mt_raw in (None, "") else int(_mt_raw)
+            from utils.helpers import norm_max_trades_per_day as _nmtd
+            max_trades_day = _nmtd(risk_management.get("max_trades_per_day", -1), -1)
         except Exception:
             max_trades_day = -1
         _unlimited_trades = max_trades_day < 0

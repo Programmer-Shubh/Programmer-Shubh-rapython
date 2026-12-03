@@ -1361,8 +1361,11 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
             risk_in["daily_take_profit"] = float(req.take_profit)
         if "max_trades_per_day" not in risk_in:
             # Rulebook profiles: Buy 2/day, Sell 5/day (default). Explicit
-            # -1 = unlimited bhi allowed hai. (Global circuit breaker nahi.)
+            # -1 / -unlimited / unlimited = unlimited. (No global circuit.)
             risk_in["max_trades_per_day"] = None
+        else:
+            from utils.helpers import norm_max_trades_per_day as _nmtd2
+            risk_in["max_trades_per_day"] = _nmtd2(risk_in.get("max_trades_per_day"), -1)
         # Trade Direction → engine gate (Both / Bullish Only / Bearish Only).
         _dir = str(getattr(req, "direction", "both") or "both").lower()
         advanced_in["direction"] = _dir if _dir in ("bullish", "bearish") else str(advanced_in.get("direction") or "both").lower()
@@ -2513,7 +2516,8 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
                                else str(risk_in.get("sl_unit") or "rs").lower()),
                    "tp_unit": ("pct" if (float(risk_in.get("daily_take_profit_pct", 0) or 0) > 0)
                                else str(risk_in.get("tp_unit") or "rs").lower()),
-                   "max_trades_per_day": int(risk_in.get("max_trades_per_day", 0) or 0)},
+                   "max_trades_per_day": __import__("utils.helpers", fromlist=["norm_max_trades_per_day"]).norm_max_trades_per_day(
+                                                risk_in.get("max_trades_per_day", 0), 0)},
         "engine": _engine_name,
         # Data-source parity (user rule 24-11): UI ko batana hai ki backtest
         # REAL option tick/chain data par chala ya Black-Scholes model par.

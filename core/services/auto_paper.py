@@ -1274,9 +1274,13 @@ def place_for_strategy(sid, signal_check="daily", timeframe=None):
         # unlimited) aur "No Re-entry"/"RE Next Day" SL block - backtest
         # engine ke EXACT same rules (parity).
         try:
-            _mtd = (rm0 or {}).get("max_trades_per_day")
-            if _mtd is not None and str(_mtd).strip() != "":
-                _mtd = int(float(_mtd))
+            from utils.helpers import norm_max_trades_per_day as _nmtd
+            _mtd_raw = (rm0 or {}).get("max_trades_per_day")
+            if _mtd_raw is not None and str(_mtd_raw).strip() != "":
+                _mtd = _nmtd(_mtd_raw, -1)
+                # -1 / 'unlimited' / '-unlimited' = UNLIMITED; only an
+                # explicit non-negative cap blocks. `max_trades_per_day=-1`
+                # is NOT "already reached".
                 if _mtd >= 0 and n_today_count >= _mtd:
                     return {"placed": placed,
                             "notes": [f"{s.get('name')}: max_trades_per_day {_mtd} reached - skipped"]}

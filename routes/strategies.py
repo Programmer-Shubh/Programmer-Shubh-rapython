@@ -669,8 +669,8 @@ def save_strategy(req: StrategyRequest):
     try:
         if isinstance(req.risk_management, dict):
             rm = req.risk_management
-            if rm.get("max_trades_per_day") in (None, ""):
-                rm["max_trades_per_day"] = -1
+            from utils.helpers import norm_max_trades_per_day as _nmtd_s
+            rm["max_trades_per_day"] = _nmtd_s(rm.get("max_trades_per_day", -1), -1)
             for _cap_key in ("daily_loss_limit", "daily_max_loss", "max_daily_loss"):
                 if _cap_key in rm and rm.get(_cap_key) in (None, ""):
                     rm[_cap_key] = 0

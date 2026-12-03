@@ -81,6 +81,19 @@ def test_need_more_than_unlimited_normalization():
     assert ap._norm_need_more_than(3) == 3
 
 
+def test_max_trades_per_day_unlimited_normalization():
+    from utils.helpers import norm_max_trades_per_day as n
+    assert n("-unlimited") == -1
+    assert n("unlimited") == -1
+    assert n("UNLIMITED") == -1
+    assert n(-1) == -1
+    assert n(None) == -1
+    assert n("", -1) == -1
+    assert n(0) == 0          # explicit zero-trades stays 0, not unlimited
+    assert n(5) == 5
+    assert n("garbage", -1) == -1  # garbage -> unlimited default, not 0
+
+
 def test_stored_5m_badge():
     assert data_source_badge({"data_source": "stored_5m_option"}) == "5M INTRADAY • 30D STORED"
 

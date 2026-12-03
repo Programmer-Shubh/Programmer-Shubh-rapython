@@ -934,6 +934,23 @@ def resolve_strategy_sltp(risk_management: dict, leg: dict = None,
     except Exception:
         return 0.0, "rs", 0.0, "rs"
 
+def norm_max_trades_per_day(value, default=-1):
+    """`max_trades_per_day=-unlimited` / 'unlimited' / -1 / None -> -1
+    (UNLIMITED). 0 stays explicit "zero trades". Positive int caps. Garbage
+    falls back to `default` (-1 = unlimited, NOT 0)."""
+    if value in (None, ""):
+        return int(default if default is not None else -1)
+    s = str(value).strip().lower().lstrip("-").strip()
+    if s in ("unlimited", "unbounded", "no_limit", "nolimit", "inf", "infinity",
+             "max", "none", "infinite"):
+        return -1
+    try:
+        n = int(float(value))
+        return n
+    except Exception:
+        return int(default if default is not None else -1)
+
+
 # ---------------- Dynamic trailing stop-loss (backtest == paper == tick) ------------
 def dynamic_trail_config(risk_management):
     """Spec §Dynamic TSL: normalize the three saved risk fields.
