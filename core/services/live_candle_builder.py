@@ -87,6 +87,19 @@ def on_tick(symbol, price, volume=0, bar_time=None):
         return None
 
 
+def bar_close_ready(tf="5m", now=None):
+    """True only in the first minute AFTER a timeframe bucket closes
+    (e.g. 09:20:01..09:20:59 for 5m). Live signals are evaluated on the
+    boundary using finalized candles up to bar T, never mid-bar."""
+    try:
+        mins = int(_TFS.get(str(tf or "5m").lower(), 5))
+        n = now or _ist_now()
+        mm = n.hour * 60 + n.minute
+        return (mm % mins == 0 and n.second >= 1)
+    except Exception:
+        return False
+
+
 def get_bars(symbol, tf="5m", max_bars=120):
     """Return completed bars for a symbol/timeframe (closed buckets only) as
     the shape the BacktestEngine expects ({trade_date, bar_time, open/high/low/
@@ -103,7 +116,16 @@ def get_bars(symbol, tf="5m", max_bars=120):
             d = dict(b)
             d.pop("_bs", None)
             out.append(d)
-        return out[-max_bars:] if max_bars else out
+        out = out[-max_bars:] if max_bars else out
+        # CLOSED-CANDLE-ONLY (spec §Closed-Candle-Only Indicator Evaluation):
+        # never hand a forming bucket to indicators/backtest. The bucket that
+        # is still building has no final OHLC -> using it repaints signals.
+        try:
+            from utils.helpers import drop_forming_bars as _dfb
+            out = _dfb(out, tf)
+        except Exception:
+            pass
+        return out
     except Exception:
         return []
 

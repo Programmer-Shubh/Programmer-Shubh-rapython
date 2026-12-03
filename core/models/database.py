@@ -350,6 +350,8 @@ class Database:
                     broker_order_id TEXT DEFAULT '',
                     exit_status TEXT DEFAULT 'manual',
                     entry_iv DOUBLE PRECISION DEFAULT NULL,
+                    active_sl DOUBLE PRECISION DEFAULT NULL,
+                    highest_favorable_price DOUBLE PRECISION DEFAULT NULL,
                     created_at TIMESTAMPTZ DEFAULT NOW(),
                     updated_at TIMESTAMPTZ DEFAULT NOW()
                 );
@@ -357,6 +359,25 @@ class Database:
                     ON paper_trades(user_id, status, created_at);
                 CREATE INDEX IF NOT EXISTS idx_paper_user_status_entry
                     ON paper_trades(user_id, status, entry_date, created_at);
+
+                -- Spec §Persistent 1-Month Intraday 5-Minute Option Data Store
+                CREATE TABLE IF NOT EXISTS intraday_option_candles (
+                    symbol TEXT NOT NULL,
+                    strike_price DOUBLE PRECISION NOT NULL,
+                    option_type TEXT NOT NULL,
+                    expiry_date TEXT NOT NULL,
+                    timeframe TEXT DEFAULT '5m',
+                    bar_time TIMESTAMPTZ NOT NULL,
+                    open_price DOUBLE PRECISION DEFAULT 0,
+                    high_price DOUBLE PRECISION DEFAULT 0,
+                    low_price DOUBLE PRECISION DEFAULT 0,
+                    close_price DOUBLE PRECISION DEFAULT 0,
+                    volume INTEGER DEFAULT 0,
+                    source TEXT DEFAULT 'fyers',
+                    PRIMARY KEY (symbol, strike_price, option_type, expiry_date, timeframe, bar_time)
+                );
+                CREATE INDEX IF NOT EXISTS idx_intra_opt_lookup
+                    ON intraday_option_candles(symbol, expiry_date, bar_time);
 
                 CREATE TABLE IF NOT EXISTS strategies (
                     id SERIAL PRIMARY KEY,
@@ -495,7 +516,8 @@ class Database:
         except Exception:
             pass
         with _sconn:
-            _sconn.executescript("""
+            try:
+                _sconn.executescript("""
                 CREATE TABLE IF NOT EXISTS bhavcopy_data (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     symbol TEXT NOT NULL,
@@ -560,6 +582,8 @@ class Database:
                     broker_order_id TEXT DEFAULT '',
                     exit_status TEXT DEFAULT 'manual',
                     entry_iv REAL DEFAULT NULL,
+                    active_sl REAL DEFAULT NULL,
+                    highest_favorable_price REAL DEFAULT NULL,
                     sl_unit TEXT DEFAULT 'rs',
                     tp_unit TEXT DEFAULT 'rs',
                     created_at TEXT DEFAULT (datetime('now')),
@@ -569,6 +593,25 @@ class Database:
                     ON paper_trades(user_id, status, created_at);
                 CREATE INDEX IF NOT EXISTS idx_paper_user_status_entry
                     ON paper_trades(user_id, status, entry_date, created_at);
+
+                -- Spec §Persistent 1-Month Intraday 5-Minute Option Data Store
+                CREATE TABLE IF NOT EXISTS intraday_option_candles (
+                    symbol TEXT NOT NULL,
+                    strike_price REAL NOT NULL,
+                    option_type TEXT NOT NULL,
+                    expiry_date TEXT NOT NULL,
+                    timeframe TEXT DEFAULT '5m',
+                    bar_time TEXT NOT NULL,
+                    open_price REAL DEFAULT 0,
+                    high_price REAL DEFAULT 0,
+                    low_price REAL DEFAULT 0,
+                    close_price REAL DEFAULT 0,
+                    volume INTEGER DEFAULT 0,
+                    source TEXT DEFAULT 'fyers',
+                    PRIMARY KEY (symbol, strike_price, option_type, expiry_date, timeframe, bar_time)
+                );
+                CREATE INDEX IF NOT EXISTS idx_intra_opt_lookup
+                    ON intraday_option_candles(symbol, expiry_date, bar_time);
 
                 CREATE TABLE IF NOT EXISTS strategies (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -644,6 +687,14 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_intra_symbol_tf
                     ON intraday_bars(symbol, timeframe, trade_date);
             """)
+            except Exception as _dbe:
+                # Drifted legacy DBs (e.g. option_ticks without trade_date)
+                # must NOT abort the whole boot: migrations below still add
+                # the new columns/tables used by live workers.
+                try:
+                    print("[db] schema script partial:", str(_dbe)[:120], flush=True)
+                except Exception:
+                    pass
         try:
             _sconn.close()
         except Exception:
@@ -683,6 +734,24 @@ class Database:
                     self.execute("ALTER TABLE paper_trades ADD COLUMN trade_type TEXT DEFAULT 'intraday'")
                 if "broker_order_id" not in cols:
                     self.execute("ALTER TABLE paper_trades ADD COLUMN broker_order_id TEXT DEFAULT ''")
+                for _cc in ("active_sl", "highest_favorable_price"):
+                    if _cc not in cols:
+                        try:
+                            self.execute(f"ALTER TABLE paper_trades ADD COLUMN {_cc} DOUBLE PRECISION DEFAULT NULL")
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            # Durable 5m option store for databases created before this spec.
+            try:
+                self.execute("""CREATE TABLE IF NOT EXISTS intraday_option_candles (
+                    symbol TEXT NOT NULL, strike_price DOUBLE PRECISION NOT NULL,
+                    option_type TEXT NOT NULL, expiry_date TEXT NOT NULL,
+                    timeframe TEXT DEFAULT '5m', bar_time TIMESTAMPTZ NOT NULL,
+                    open_price DOUBLE PRECISION DEFAULT 0, high_price DOUBLE PRECISION DEFAULT 0,
+                    low_price DOUBLE PRECISION DEFAULT 0, close_price DOUBLE PRECISION DEFAULT 0,
+                    volume INTEGER DEFAULT 0, source TEXT DEFAULT 'fyers',
+                    PRIMARY KEY (symbol, strike_price, option_type, expiry_date, timeframe, bar_time))""")
             except Exception:
                 pass
             try:
@@ -746,6 +815,25 @@ class Database:
                 self.execute("ALTER TABLE paper_trades ADD COLUMN sl_unit TEXT DEFAULT 'rs'")
             if "tp_unit" not in cols:
                 self.execute("ALTER TABLE paper_trades ADD COLUMN tp_unit TEXT DEFAULT 'rs'")
+            for _cc in ("active_sl", "highest_favorable_price"):
+                if _cc not in cols:
+                    try:
+                        self.execute(f"ALTER TABLE paper_trades ADD COLUMN {_cc} REAL DEFAULT NULL")
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        try:
+            self.execute("""CREATE TABLE IF NOT EXISTS intraday_option_candles (
+                symbol TEXT NOT NULL, strike_price REAL NOT NULL,
+                option_type TEXT NOT NULL, expiry_date TEXT NOT NULL,
+                timeframe TEXT DEFAULT '5m', bar_time TEXT NOT NULL,
+                open_price REAL DEFAULT 0, high_price REAL DEFAULT 0,
+                low_price REAL DEFAULT 0, close_price REAL DEFAULT 0,
+                volume INTEGER DEFAULT 0, source TEXT DEFAULT 'fyers',
+                PRIMARY KEY (symbol, strike_price, option_type, expiry_date, timeframe, bar_time))""")
+            self.execute("CREATE INDEX IF NOT EXISTS idx_intra_opt_lookup "
+                         "ON intraday_option_candles(symbol, expiry_date, bar_time)")
         except Exception:
             pass
         try:

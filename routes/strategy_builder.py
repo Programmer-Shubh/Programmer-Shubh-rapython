@@ -1867,6 +1867,16 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
             # kata tha aur win-rate 100% dikhta tha). Daily prefetch skip.
             _is_intra_tf = timeframe in ("1m", "5m", "15m", "30m", "1h")
             engine._intraday_bars = bool(_is_intra_tf)
+            # SPEC §9: use the persistent 30-day 5m OPTION store exclusively
+            # for intraday runs when it has data (no EOD bhavcopy fallback).
+            _stored_5m_on = False
+            if _is_intra_tf:
+                try:
+                    from core.services.intraday_option_store import coverage as _store_cov
+                    _stored_5m_on = int((_store_cov(_sym, 30) or {}).get("stored") or 0) > 0
+                except Exception:
+                    _stored_5m_on = False
+                engine._stored_5m = _stored_5m_on
             if _use_db and not _is_intra_tf:
                 try:
                     engine.prefetch_option_premiums(_sym, start_date, end_date)
@@ -1947,7 +1957,9 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
                 pass
             try:
                 _dq_src = str(_hist_src or "")
-                if _dq_src == "nse_official_db":
+                if _stored_5m_on:
+                    _dq = {"source": "5M INTRADAY • 30D STORED", "status": "VALID"}
+                elif _dq_src == "nse_official_db":
                     _dq = {"source": "NSE official", "status": "VALID"}
                 elif _dq_src == "tradingview_intraday":
                     _dq = {"source": "TradingView intraday", "status": "SECONDARY_ONLY"}
@@ -2496,9 +2508,10 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
         # Data-source parity (user rule 24-11): UI ko batana hai ki backtest
         # REAL option tick/chain data par chala ya Black-Scholes model par.
         # tick_mode tabhi real jab user ne data_mode maanga HO aur ticks store ho.
-        "data_source": ("fake_fallback" if _fake_fills > 0 else
-                        (_tick_src if (_tick_mode and _tick_n > 0 and _tick_src)
-                         else "no_real_option_data")),
+        "data_source": ("stored_5m_option" if _stored_5m_on else
+                        ("fake_fallback" if _fake_fills > 0 else
+                         (_tick_src if (_tick_mode and _tick_n > 0 and _tick_src)
+                          else "no_real_option_data"))),
         "tick_count": _tick_n,
         "tick_source": _tick_src,
         "tick_reason": _tick_reason,  # kyoon Black-Scholes / auto-seed note (UI toast)

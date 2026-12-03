@@ -252,6 +252,11 @@
                     <div class="col-md-3"><label class="form-label small">Lock profit</label><input type="number" class="form-control form-control-sm" id="s-lock-amount" value="1" min="0" step="1"></div>
                     <div class="col-md-3"><label class="form-label small">Max Trades/Day</label><input type="number" class="form-control form-control-sm" id="s-mtd" value="5" min="1"></div>
                 </div>
+                <div class="row g-2 mt-1">
+                    <div class="col-md-4"><label class="form-label small">Fixed SL (pts) — dynamic TSL</label><input type="number" class="form-control form-control-sm" id="s-fixed-sl-pts" value="0" min="0" step="1" placeholder="initial SL distance in points"></div>
+                    <div class="col-md-4"><label class="form-label small">Trail Trigger (pts)</label><input type="number" class="form-control form-control-sm" id="s-trigger-pts" value="0" min="0" step="1" placeholder="e.g. 20"></div>
+                    <div class="col-md-4"><label class="form-label small">Trail Step (pts)</label><input type="number" class="form-control form-control-sm" id="s-trail-step" value="0" min="0" step="1" placeholder="e.g. 10"></div>
+                </div>
             </div>
             <div class="row mt-3">
                 <div class="col-md-6"><label class="form-label">Enter the duration of your backtest</label></div>

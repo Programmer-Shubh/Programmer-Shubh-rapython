@@ -386,26 +386,33 @@ def opportunities_4part(min_score: int = 80, debug: int = 0, refresh: int = 0):
     except: min_score=80
     try: refresh=int(refresh or 0)
     except: refresh=0
-    if refresh:
-        # Manual refresh: real scan synchronously (history 10-min cached hai,
-        # to tez; cold par client 80s me abort karke Retry dikhata hai).
+    def _kick_scan(_key, _ms):
+        # Non-blocking refresh: a cold 60-symbol scan used to run IN the
+        # request thread and the client aborted at 80s ("Load failed").
+        def _bg():
+            try:
+                _cache_set(_key, OptionScanner().get_4_part_opportunities(min_score=_ms))
+            except Exception:
+                pass
         try:
-            s = OptionScanner()
-            real = s.get_4_part_opportunities(min_score=min_score)
-            _cache_set(f"opp4_{min_score}", real)
-            if debug:
-                return _attach_opp_debug(real, s, min_score)
-            return real
-        except Exception as e:
-            k = f"opp4_{min_score}"
-            cached = _cache_get(k)
-            if cached:
-                return cached[1]
-            dummy = _dummy_4part(min_score)
-            _cache_set(k, dummy)
-            if debug:
-                return _attach_opp_debug(dummy, None, min_score)
-            return dummy
+            _th.Thread(target=_bg, daemon=True).start()
+        except Exception:
+            pass
+
+    if refresh:
+        k = f"opp4_{min_score}"
+        cached = _cache_get(k)
+        stale = cached[1] if cached else _dummy_4part(min_score)
+        _kick_scan(k, min_score)   # real scan starts now, served on next poll
+        try:
+            stale["refreshing"] = True
+        except Exception:
+            pass
+        if not cached:
+            _cache_set(k, stale)
+        if debug:
+            return _attach_opp_debug(stale, None, min_score)
+        return stale
     if _rate_limit(f"opp4_{min_score}", 2.0):
         k=f"opp4_{min_score}"; cached=_cache_get(k)
         if cached and _t.time()-cached[0] < 120: return cached[1]
@@ -428,23 +435,19 @@ def opportunities_4part(min_score: int = 80, debug: int = 0, refresh: int = 0):
         if debug:
             return _attach_opp_debug(cached_val, None, min_score)
         return cached_val
-    # Cache miss -> compute real scan instantly (no dummy) — user wants
-    # SuperTrend+MACD real conditions, not Instant view. 8-10s first load
-    # is okay; next loads are cached (<10ms).
+    # Cache miss -> NEVER block the request. Serve an honest placeholder
+    # immediately and compute the real SuperTrend+MACD scan in a daemon
+    # thread; the next poll (150s) gets the real list.
+    cold = _dummy_4part(min_score)
     try:
-        s = OptionScanner()
-        real = s.get_4_part_opportunities(min_score=min_score)
-        _cache_set(k, real)
-        if debug:
-            return _attach_opp_debug(real, s, min_score)
-        return real
-    except Exception as e:
-        # Fallback to dummy only if real fails
-        dummy = _dummy_4part(min_score)
-        _cache_set(k, dummy)
-        if debug:
-            return _attach_opp_debug(dummy, None, min_score)
-        return dummy
+        cold["refreshing"] = True
+    except Exception:
+        pass
+    _cache_set(k, cold)
+    _kick_scan(k, min_score)
+    if debug:
+        return _attach_opp_debug(cold, None, min_score)
+    return cold
 
 
 def _db_max_date():

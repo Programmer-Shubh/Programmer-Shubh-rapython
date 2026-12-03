@@ -355,6 +355,8 @@ def data_source_badge(result) -> str:
                or _advanced.get("data_mode") or "").lower()
     def _label(s):
         s = str(s or "").lower()
+        if any(k in s for k in ("stored_5m", "5m intraday", "5m_intraday", "30d stored")):
+            return "5M INTRADAY • 30D STORED"
         if any(k in s for k in ("1m_chain", "1m option chain", "real_1m", "option_chain")):
             return "1M OPTION CHAIN"
         if any(k in s for k in ("tick", "fyers_ws", "parquet")):
@@ -672,6 +674,13 @@ def save_strategy(req: StrategyRequest):
             for _cap_key in ("daily_loss_limit", "daily_max_loss", "max_daily_loss"):
                 if _cap_key in rm and rm.get(_cap_key) in (None, ""):
                     rm[_cap_key] = 0
+            # Spec §Dynamic TSL: persist the three canonical point fields so
+            # backtest, sl-monitor and fast-exit tick all read the same config.
+            from utils.helpers import dynamic_trail_config as _dtcfg
+            _fx, _tg, _sp = _dtcfg(rm)
+            rm["fixed_sl_pts"] = _fx
+            rm["trail_trigger_pts"] = _tg
+            rm["trail_step_pts"] = _sp
     except Exception:
         pass
     db = Database.get_instance()

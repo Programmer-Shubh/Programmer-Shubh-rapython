@@ -118,6 +118,73 @@ def _open_trades():
     return rows
 
 
+_TSL_CACHE = {}
+_TSL_CACHE_TS = {}
+
+
+def _tsl_cfg(strategy_id):
+    """Spec §Dynamic TSL: cached risk-level trigger/step config. Read once
+    per 5 minutes, not on every tick."""
+    try:
+        sid = int(strategy_id or 0)
+    except Exception:
+        return None
+    if not sid:
+        return None
+    import time as _t
+    now = _t.time()
+    if now - float(_TSL_CACHE_TS.get(sid) or 0) < 300 and sid in _TSL_CACHE:
+        return _TSL_CACHE[sid]
+    cfg = None
+    try:
+        import json as _js
+        from core.models.database import Database
+        from utils.helpers import dynamic_trail_config as _dtcfg
+        row = Database.get_instance().fetch_one(
+            "SELECT risk_management FROM strategies WHERE id=?", [sid])
+        _fx, _trig, _stp = _dtcfg(_js.loads((row or {}).get("risk_management") or "{}") or {})
+        if _trig > 0:
+            cfg = {"fixed_sl_pts": _fx, "trail_trigger_pts": _trig, "trail_step_pts": _stp}
+    except Exception:
+        cfg = None
+    _TSL_CACHE[sid] = cfg
+    _TSL_CACHE_TS[sid] = now
+    return cfg
+
+
+_TSL_PERSIST_TS = {}
+
+
+def _persist_tsl(tid, best, active_sl=None):
+    """Tick-level trail progress -> DB (survives worker restart)."""
+    try:
+        import time as _tp_t
+        _now = _tp_t.time()
+        # Throttle writes to ~1/s per trade; in-memory best still updates
+        # every tick, and active_sl is written as soon as it changes.
+        if active_sl is None and _now - float(_TSL_PERSIST_TS.get(tid) or 0) < 1.0:
+            return
+        _TSL_PERSIST_TS[tid] = _now
+        import json as _js
+        from core.models.database import Database
+        row = Database.get_instance().fetch_one(
+            "SELECT auto_action FROM paper_trades WHERE id=?", [tid])
+        raw = (row or {}).get("auto_action")
+        st = _js.loads(raw) if isinstance(raw, str) and raw.strip().startswith("{") else {}
+        st = dict(st or {})
+        st["highest_favorable_price"] = round(float(best), 2)
+        st["trail_best"] = round(float(best), 2)
+        if active_sl is not None:
+            st["active_sl"] = round(float(active_sl), 4)
+        Database.get_instance().execute(
+            "UPDATE paper_trades SET auto_action=?, highest_favorable_price=?, "
+            "active_sl=COALESCE(?,active_sl), updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            [_js.dumps(st), round(float(best), 2),
+             float(active_sl) if active_sl is not None else None, int(tid)])
+    except Exception:
+        pass
+
+
 def _levels(trade):
     """Cached SL/TP premium levels (single source: utils.helpers)."""
     try:
@@ -279,6 +346,42 @@ def _evaluate_and_exit(t, price, source="broker"):
     if price <= 0:
         return None, {"id": tid, "symbol": t.get("symbol"), "reason": "quote 0"}
     entry = lv["entry"]
+    # PARITY: SL/TP anchored to the backtest signal premium, not live fill.
+    try:
+        import json as _js_e
+        _raw = t.get("auto_action")
+        _st0 = _js_e.loads(_raw) if isinstance(_raw, str) and _raw.strip().startswith("{") else {}
+        if float((_st0 or {}).get("signal_entry_price") or 0) > 0:
+            entry = float(_st0["signal_entry_price"])
+    except Exception:
+        pass
+    # Spec §Dynamic TSL on EVERY fyers_ws tick.
+    _tslc = _tsl_cfg(t.get("strategy_id"))
+    if _tslc and float(_tslc.get("trail_trigger_pts") or 0) > 0:
+        try:
+            import json as _js_s
+            from utils.helpers import next_trailing_sl as _ntsl, sltp_premium_level as _slvl
+            _fixed = float(_tslc.get("fixed_sl_pts") or 0)
+            if _fixed > 0:
+                sl_level = _slvl(entry, _fixed, max(int(t.get("quantity") or 1), 1), 1,
+                                 t.get("transaction_type"), True, unit="pt")
+            _raw = t.get("auto_action")
+            _st = _js_s.loads(_raw) if isinstance(_raw, str) and _raw.strip().startswith("{") else {}
+            _st = dict(_st or {})
+            _best = float(_st.get("highest_favorable_price") or _st.get("trail_best")
+                          or t.get("highest_favorable_price") or 0)
+            if _best <= 0 or (lv["is_buy"] and price > _best) or ((not lv["is_buy"]) and price < _best):
+                _best = float(price)
+            _old = float(_st.get("active_sl") or t.get("active_sl") or 0)
+            _sl2, _fav, _armed = _ntsl(entry, _best, lv["is_buy"], sl_level,
+                                       float(_tslc["trail_trigger_pts"]),
+                                       float(_tslc.get("trail_step_pts") or 0),
+                                       active_sl=_old or None)
+            if _armed:
+                sl_level = _sl2
+            _persist_tsl(tid, _best, _sl2 if _armed else None)
+        except Exception:
+            pass
     # wrong-contract / hard spike guard (same as auto_trade)
     try:
         ratio = (price / entry) if entry > 0 else 0.0

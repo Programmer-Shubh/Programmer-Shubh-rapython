@@ -226,6 +226,19 @@ async def _startup_background():
         _th6.Thread(target=_live_sig_loop, daemon=True).start()
     except: pass
     try:
+        # Spec §Persistent 1-Month Intraday 5-Minute Option Data Store:
+        # after 15:45 IST fetch rolling 30d 5m spot + ATM/OTM option candles
+        # from Fyers history into intraday_option_candles (daemon, non-blocking).
+        from core.services.intraday_option_store import start_background as _ios_bg
+        _ios_bg()
+    except: pass
+    try:
+        # Spec §Worker Health & Sync: watchdog restarts sl-monitor / fast-exit
+        # tick stream / live-signals / 5m store if a worker thread dies.
+        from core.services.worker_watchdog import start_watchdog as _wd
+        _wd(30)
+    except: pass
+    try:
         # Opportunities cache warmup: cold scans exceed the UI timeout.
         def _opp_warm():
             import time as _t

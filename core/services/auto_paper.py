@@ -431,11 +431,17 @@ def _today_signal(sid, s, today, need_more_than=0):
             req.exit_conditions = _load_conds(s, "exit_conditions")
             return _run_backtest_core(req)
 
-        with _cf.ThreadPoolExecutor(max_workers=1) as _ex:
-            try:
-                res = _ex.submit(_run).result(timeout=180)
-            except Exception as e:
-                return _sig_store(False, f"engine timeout/fail: {e}"[:100])
+        # REAL timeout: `with ThreadPoolExecutor` used to call shutdown(wait=True)
+        # even after result(timeout=...) raised - the runaway engine thread kept
+        # burning CPU/network and piled up every cycle. Explicit executor +
+        # non-blocking shutdown + cooperative BacktestEngine._deadline.
+        _ex = _cf.ThreadPoolExecutor(max_workers=1)
+        try:
+            res = _ex.submit(_run).result(timeout=180)
+        except Exception as e:
+            return _sig_store(False, f"engine timeout/fail: {e}"[:100])
+        finally:
+            _ex.shutdown(wait=False, cancel_futures=True)
         try:
             # trade_list TOP-LEVEL aata hai _run_backtest_core se (metrics ke
             # andar NAHI - purana path hamesha [] deta tha = auto kabhi nahi
@@ -626,17 +632,35 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
                 bars = []
             if len(bars) < 25:
                 _ic = _INTRA_CACHE.get(_ick)
-                if _ic and time.time() - _ic[0] < _INTRA_TTL:
+                if _ic and time.time() - _ic[0] < _INTRA_TTL and len(_ic[1] or []) >= 25:
                     bars = _ic[1]
                 else:
-                    from core.services.scanner import OptionScanner
-                    bars = OptionScanner()._fetch_intraday_bars(sym, _tf0)
+                    # PERSISTED 5m STORE FIRST (spec §Persistent 1-Month Store):
+                    # cached REAL 5m bars survive WS outage/provider 429 —
+                    # earlier all strategies skipped with "no fresh bars"
+                    # because only WS + Yahoo (3x10s) were tried.
                     try:
-                        _INTRA_CACHE[_ick] = (time.time(), bars)
-                        if len(_INTRA_CACHE) > 20:
-                            _INTRA_CACHE.pop(next(iter(_INTRA_CACHE)))
+                        import datetime as _dtb
+                        _endb = _dtb.datetime.strptime(today, "%Y-%m-%d").date()
+                        _ist_today = (_dtb.datetime.utcnow() + _dtb.timedelta(hours=5, minutes=30)).date()
+                        if _endb == _ist_today:
+                            _startb = (_endb - _dtb.timedelta(days=10)).strftime("%Y-%m-%d")
+                            from core.services.intraday_cache import get_cached_bars as _cached_bars
+                            bars = _cached_bars(sym, _tf0, _startb, today) or []
                     except Exception:
-                        pass
+                        bars = []
+                    if len(bars) < 25:
+                        from core.services.scanner import OptionScanner
+                        bars = OptionScanner()._fetch_intraday_bars(sym, _tf0) or []
+                    # NEVER cache an empty result: one provider failure used
+                    # to make every strategy report "no fresh bars" for 60s.
+                    if len(bars) >= 25:
+                        try:
+                            _INTRA_CACHE[_ick] = (time.time(), bars)
+                            if len(_INTRA_CACHE) > 20:
+                                _INTRA_CACHE.pop(next(iter(_INTRA_CACHE)))
+                        except Exception:
+                            pass
         except Exception:
             bars = []
         if not bars or len(bars) < 25:
@@ -702,6 +726,9 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
             # print exists, so allow a REAL live chain/broker LTP to price the
             # entry (never a synthetic BS premium). Backtests don't set this.
             eng._allow_live_premium = True
+            # NEXT-CANDLE execution + real deadline (spec): signal on closed
+            # bar T, fill on T+1 open; engine must stop within worker budget.
+            eng._deadline = time.time() + 95
             try:
                 eng.bt_expiry = str((adv or {}).get("expiry_date") or "")
             except Exception:
@@ -712,11 +739,14 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
                            adv, risk, is_live=False)
 
         import concurrent.futures as _cf
-        with _cf.ThreadPoolExecutor(max_workers=1) as _ex:
-            try:
-                res = _ex.submit(_run).result(timeout=120)
-            except Exception as e:
-                return None, (f"engine timeout/fail: {e}"[:100]), None, 0.0
+        # Real timeout (no shutdown(wait=True) trap), see daily gate above.
+        _ex = _cf.ThreadPoolExecutor(max_workers=1)
+        try:
+            res = _ex.submit(_run).result(timeout=120)
+        except Exception as e:
+            return None, (f"engine timeout/fail: {e}"[:100]), None, 0.0
+        finally:
+            _ex.shutdown(wait=False, cancel_futures=True)
         try:
             # CRITICAL FIX (24-11): purana path `metrics.trade_list` hamesha
             # KHALI tha - _final_res (routes/strategy_builder.py) metrics ko
@@ -773,7 +803,22 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
         except Exception:
             pass
         if fired:
-            return fired, f"{len(fired)} leg(s) fired on {_tf0}", _sig_strike, _sig_price
+            # NEXT-CANDLE audit: signal confirmed at close of candle T, paper
+            # order placed at the opening tick of candle T+1. Log both clocks.
+            try:
+                _sig_bar = bars[-1] if bars else {}
+                _sig_clock = str(_sig_bar.get("bar_time") or "")[:16]
+                if not _sig_clock:
+                    _sig_clock = str(_sig_bar.get("trade_date") or "")[:10]
+            except Exception:
+                _sig_clock = ""
+            try:
+                import datetime as _dt_sig
+                _istnow = (_dt_sig.datetime.utcnow() + _dt_sig.timedelta(hours=5, minutes=30)).strftime("%H:%M")
+            except Exception:
+                _istnow = ""
+            return fired, (f"{len(fired)} leg(s) fired on {_tf0} "
+                           f"(signal T-close {_sig_clock} -> entry T+1 open {_istnow})"), _sig_strike, _sig_price
         return None, f"no {_tf0} signal right now", None, 0.0
     except Exception as e:
         return None, (f"signal-check fail: {e}"[:120]), None, 0.0
@@ -1234,6 +1279,15 @@ def live_signal_pass(min_interval=240):
         def _one_live(_s):
             try:
                 _tf = _rt_lv(_s.get("advanced_options"), _s.get("timeframe"))
+                # Closed-candle-only boundary: evaluate only in the first
+                # minute AFTER the TF bar closes (09:20:01, 09:25:01, ...),
+                # never mid-bar where indicators would repaint.
+                try:
+                    from core.services.live_candle_builder import bar_close_ready as _bcr
+                    if not _bcr(_tf):
+                        return {"placed": [], "notes": [f"{_tf} bar-close boundary wait - skipped"]}
+                except Exception:
+                    pass
                 return place_for_strategy(_s.get("id"), signal_check="intraday", timeframe=_tf)
             except Exception as _e:
                 return {"placed": [], "notes": [f"live signal-check crash: {str(_e)[:100]}"]}

@@ -27,7 +27,9 @@ _TRAIL_CFG_TS = {}
 
 
 def _strategy_trail_cfg(strategy_id):
-    """{lock_at: %, lock_amt: %} from the strategy's advanced_options."""
+    """Trailing config: legacy lock_* (advanced_options) + spec §Dynamic TSL
+    fields (risk_management.fixed_sl_pts / trail_trigger_pts / trail_step_pts).
+    5-min cache keeps the 10s monitor from hammering the DB."""
     try:
         sid = int(strategy_id or 0)
     except Exception:
@@ -42,9 +44,11 @@ def _strategy_trail_cfg(strategy_id):
     try:
         import json as _js
         from core.models.database import Database
+        from utils.helpers import dynamic_trail_config as _dtcfg
         row = Database.get_instance().fetch_one(
-            "SELECT advanced_options FROM strategies WHERE id=?", [sid])
+            "SELECT advanced_options, risk_management FROM strategies WHERE id=?", [sid])
         adv = _js.loads((row or {}).get("advanced_options") or "{}") or {}
+        risk = _js.loads((row or {}).get("risk_management") or "{}") or {}
         if isinstance(adv, dict):
             _la = float(adv.get("lock_profit_at") or 0)
             _lp = float(adv.get("lock_profit") or 0)
@@ -55,11 +59,42 @@ def _strategy_trail_cfg(strategy_id):
                 cfg = {"lock_at": _la, "lock_amt": _lp,
                        "unit": str(adv.get("lock_profit_unit") or "pct").lower(),
                        "mode": str(adv.get("trailing") or "")}
+        _fx, _trig, _stp = _dtcfg(risk)
+        if _trig > 0:
+            cfg = cfg or {}
+            cfg.update({"fixed_sl_pts": _fx, "trail_trigger_pts": _trig,
+                        "trail_step_pts": _stp})
     except Exception:
         cfg = None
     _TRAIL_CFG[sid] = cfg
     _TRAIL_CFG_TS[sid] = now
     return cfg
+
+
+def _persist_tsl_state(trade_id, best, active_sl=None):
+    """Persist trail progress so worker restart never resets the stop."""
+    try:
+        import json as _js
+        _aa = {}
+        try:
+            _row = Database.get_instance().fetch_one(
+                "SELECT auto_action FROM paper_trades WHERE id=?", [trade_id])
+            _raw = (_row or {}).get("auto_action")
+            if isinstance(_raw, str) and _raw.strip().startswith("{"):
+                _aa = _js.loads(_raw) or {}
+        except Exception:
+            pass
+        _aa["highest_favorable_price"] = round(float(best), 2)
+        _aa["trail_best"] = round(float(best), 2)
+        if active_sl is not None:
+            _aa["active_sl"] = round(float(active_sl), 4)
+        Database.get_instance().execute(
+            "UPDATE paper_trades SET auto_action=?, highest_favorable_price=?, "
+            "active_sl=COALESCE(?,active_sl), updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            [_js.dumps(_aa), round(float(best), 2),
+             float(active_sl) if active_sl is not None else None, int(trade_id)])
+    except Exception:
+        pass
 
 
 _EXIT_CFG = {}
@@ -187,9 +222,15 @@ def check_stoploss_target(confirm_secs=2):
         # Shared levels (utils.helpers.sltp_premium_level): backtest se identical.
         # Old inline copy yahan duplicate thi (drift ka khatra) - ab single source.
         from utils.helpers import sltp_premium_level as _lvl
+        _trail_cfg = _strategy_trail_cfg(trade.get("strategy_id"))
+        _dyn_trail = bool(_trail_cfg and float(_trail_cfg.get("trail_trigger_pts") or 0) > 0)
         _qty = int(trade.get("quantity", 1) or 1)
         _sl_u = trade.get("sl_unit") or None
         _tp_u = trade.get("tp_unit") or None
+        if _dyn_trail and float((_trail_cfg or {}).get("fixed_sl_pts") or 0) > 0:
+            # Spec §Dynamic TSL: initial SL from explicit fixed point distance.
+            sl = float(_trail_cfg["fixed_sl_pts"])
+            _sl_u = "pt"
         # Lot fallback: stored 0/NULL par effective_lot_size (sibling paths
         # trade_model 208-211 jaisa). Seedha 0 jaane par units=1 hokar SL
         # level 0.05/1600 ban jata tha = SL kabhi nahi kat-ta tha.
@@ -255,6 +296,31 @@ def check_stoploss_target(confirm_secs=2):
                             _trail_armed = True
             except Exception:
                 _trail_armed = False
+        # Spec §Dynamic TSL (worker): track highest/lowest favourable price on
+        # every scan (fyers_ws tick path in fast_exit too), arm at trigger and
+        # advance by step. active_sl + best are PERSISTED, so a restart does
+        # not reset trailing progress.
+        if _dyn_trail and entry > 0:
+            try:
+                import json as _js2
+                from utils.helpers import next_trailing_sl as _ntsl
+                _raw = trade.get("auto_action")
+                _st = _js2.loads(_raw) if isinstance(_raw, str) and _raw.strip().startswith("{") else {}
+                _st = dict(_st or {})
+                _best = float(_st.get("highest_favorable_price") or _st.get("trail_best") or 0)
+                if _best <= 0 or (is_buy and current > _best) or ((not is_buy) and current < _best):
+                    _best = float(current)
+                _sl2, _fav, _armed = _ntsl(
+                    entry, _best, is_buy, sl_level,
+                    float(_trail_cfg.get("trail_trigger_pts") or 0),
+                    float(_trail_cfg.get("trail_step_pts") or 0),
+                    active_sl=_st.get("active_sl"))
+                if _armed:
+                    sl_level = _sl2
+                    _trail_armed = True
+                _persist_tsl_state(trade.get("id"), _best, _sl2 if _armed else None)
+            except Exception:
+                pass
         # Conservative intra-candle: current is proxy for High/Low - hit if breached
         hit_sl = (current <= sl_level) if is_buy else (current >= sl_level) if sl_level > 0 else False
         hit_tp = (current >= tp_level) if is_buy else (current <= tp_level) if tp_level > 0 else False

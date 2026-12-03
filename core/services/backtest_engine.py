@@ -121,6 +121,9 @@ class BacktestEngine:
             self._used_intraday_bars = False
         self._trade_mode = str(advanced_options.get("trade_mode") or "").lower()
         self._advanced = advanced_options
+        # Spec §Dynamic TSL: risk-level trailing fields (fixed_sl_pts /
+        # trail_trigger_pts / trail_step_pts) travel with the saved strategy.
+        self._risk_config = risk_management if isinstance(risk_management, dict) else {}
         # Trade Direction (Both / Bullish Only / Bearish Only). Global gate —
         # per-leg Trigger On ke saath milkar chalata hai.
         self._direction = str(advanced_options.get("direction", "both") or "both").lower()
@@ -499,6 +502,17 @@ class BacktestEngine:
 
         session_start_idx = min_bars  # bar index where the current session started
         for i in range(min_bars, len(historical)):
+            # Cooperative deadline: live/daily workers give each signal check
+            # a hard wall-clock budget. Timeout used to be a fake - the worker
+            # thread kept running after future.result(timeout=...) because
+            # ThreadPoolExecutor.__exit__ waits. Check here so the engine
+            # stops on time (positions are closed honestly below).
+            try:
+                if getattr(self, "_deadline", 0) and time.time() > self._deadline:
+                    self._deadline_hit = True
+                    break
+            except Exception:
+                pass
             cur = historical[i]
             try:
                 self._cur_close = float(cur.get("close_price", 0) or 0)
@@ -667,7 +681,7 @@ class BacktestEngine:
                 exit_prem = TransactionCosts.apply_fill_slippage(exit_prem, "SELL" if txn_type == "buy" else "BUY", self.is_live, slippage_pct=float(getattr(self, "_slippage_pct", 0.5) or 0.5))
                 self._close_position(entries, exits, entry, exit_prem, pending_exit, cur_date, qty, txn_type,
                                      trigger=f"signal:{pending_exit}")
-                daily_pnl += exits[-1]["pnl"]
+                daily_pnl += (exits[-1]["pnl"] if exits else 0.0)
                 if (daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit) or (strategy_sl > 0 and daily_pnl <= -strategy_sl) or (strategy_tp > 0 and daily_pnl >= strategy_tp):
                     kill_switch_on = True
                 pending_exit = None
@@ -697,7 +711,7 @@ class BacktestEngine:
                         }
                         self._close_spread(entries, exits, entry, _rsn, cur_date,
                                            trigger=_trig, net_fill_target=_fill)
-                        daily_pnl += exits[-1]["pnl"]
+                        daily_pnl += (exits[-1]["pnl"] if exits else 0.0)
                         if daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit:
                             kill_switch_on = True
                 elif not entry.get("is_spread") and (leg_sl > 0 or leg_tp > 0):
@@ -762,7 +776,7 @@ class BacktestEngine:
                         }
                         self._close_position(entries, exits, entry, sl_exit, _reason, cur_date, qty, txn_type,
                                              trigger=_trig)
-                        daily_pnl += exits[-1]["pnl"]
+                        daily_pnl += (exits[-1]["pnl"] if exits else 0.0)
                         if daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit:
                             kill_switch_on = True
 
@@ -793,7 +807,7 @@ class BacktestEngine:
                             exit_prem = TransactionCosts.apply_fill_slippage(exit_prem, "SELL" if txn_type == "buy" else "BUY", self.is_live, slippage_pct=float(getattr(self, "_slippage_pct", 0.5) or 0.5))
                             self._close_position(entries, exits, entry, exit_prem, "strategy_sl_tp", cur_date, qty, txn_type,
                                                  trigger=_trig_mtm)
-                        daily_pnl += exits[-1]["pnl"]
+                        daily_pnl += (exits[-1]["pnl"] if exits else 0.0)
                     kill_switch_on = True
 
             # Intraday square-off, same SESSION as entry (never next-day):
@@ -834,7 +848,7 @@ class BacktestEngine:
                     exit_prem = TransactionCosts.apply_fill_slippage(exit_prem, "SELL" if txn_type == "buy" else "BUY", self.is_live, slippage_pct=float(getattr(self, "_slippage_pct", 0.5) or 0.5))
                     self._close_position(entries, exits, entry, exit_prem, "intraday", cur_date, qty, txn_type,
                                          trigger="EOD")
-                daily_pnl += exits[-1]["pnl"]
+                daily_pnl += (exits[-1]["pnl"] if exits else 0.0)
                 if (daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit) or (strategy_sl > 0 and daily_pnl <= -strategy_sl) or (strategy_tp > 0 and daily_pnl >= strategy_tp):
                     kill_switch_on = True
 
@@ -851,7 +865,7 @@ class BacktestEngine:
                     exit_prem = TransactionCosts.apply_fill_slippage(exit_prem, "SELL" if txn_type == "buy" else "BUY", self.is_live, slippage_pct=float(getattr(self, "_slippage_pct", 0.5) or 0.5))
                     self._close_position(entries, exits, entry, exit_prem, "expiry_squareoff", cur_date, qty, txn_type,
                                          trigger="expiry")
-                daily_pnl += exits[-1]["pnl"]
+                daily_pnl += (exits[-1]["pnl"] if exits else 0.0)
                 if (daily_loss_limit > 0 and daily_pnl <= -daily_loss_limit) or (strategy_sl > 0 and daily_pnl <= -strategy_sl) or (strategy_tp > 0 and daily_pnl >= strategy_tp):
                     kill_switch_on = True
                 self.bt_expiry = ""
@@ -1084,9 +1098,19 @@ class BacktestEngine:
             self._square_off_expiry(historical, entries, exits, symbol, option_type, txn_type, qty, risk_management,
                                     cur_date=historical[-1]["trade_date"])
 
-        while len(exits) < len(entries):
+        # Bounded: a bad/unpriceable entry must never spin the run forever.
+        _close_passes = 0
+        while len(exits) < len(entries) and _close_passes <= len(entries) + 2:
+            _close_passes += 1
             idx = len(exits)
             entry = entries[idx]
+            if entry.get("_skip_exit") or entry.get("unpriceable"):
+                exits.append({"date": str(start_date)[:10], "strike": entry.get("strike", 0),
+                              "price": 0.0, "quantity": 0, "exit_costs": {"total": 0.0},
+                              "reason": "unpriceable", "pnl": 0.0, "time": "",
+                              "trigger": "end_of_period", "prem_src": "no_data",
+                              "exit_status": "unpriceable"})
+                continue
             last = historical[-1]
             if entry.get("is_spread"):
                 self._close_spread(entries, exits, entry, "end_of_period", last["trade_date"])
@@ -2655,6 +2679,24 @@ class BacktestEngine:
                 else:  # sell
                     if (entry_price - _prev) > 0 and (sl_level == 0 or sl_level > entry_price):
                         sl_level = entry_price
+        # Spec §Dynamic TSL: trigger/step state machine mirroring paper workers.
+        # Prev bar's best (never the current bar's extreme) is used, so the
+        # stop for bar i cannot be raised by the same bar that tests it.
+        try:
+            from utils.helpers import dynamic_trail_config as _dtcfg, next_trailing_sl as _ntsl
+            _fx, _trig, _stp = _dtcfg(getattr(self, "_risk_config", {}) or {})
+            if _trig > 0 and entry_idx is not None:
+                _prev_best = float(self._trailing_best.get(entry_idx) or 0)
+                _old_sl = float((getattr(self, "_active_sl", {}) or {}).get(entry_idx) or 0)
+                _sl2, _fav, _armed = _ntsl(entry_price, _prev_best,
+                                            (txn_type or "buy") == "buy",
+                                            sl_level, _trig, _stp,
+                                            active_sl=_old_sl or None)
+                if _armed:
+                    sl_level = _sl2
+                    self._active_sl[entry_idx] = _sl2
+        except Exception:
+            pass
         try:
             self._last_sl_trailed = abs(float(sl_level) - float(self._sl_initial_level or 0)) > 0.0001
         except Exception:
@@ -2741,6 +2783,46 @@ class BacktestEngine:
                                         bar_open=prem_open)
         return self._confirm_tp(_hit, txn_type, tp_level, prem_close)
 
+    def _stored_5m_option_bar(self, date, strike, option_type):
+        """Spec §9: dedicated 5m option store is the SOURCE OF TRUTH when
+        the route flags stored data. Exact clocked bar only -> no look-ahead."""
+        if getattr(self, "_skip_db", False):
+            return None
+        clock = str(getattr(self, "_cur_bar_time", "") or "")
+        if not clock:
+            return None
+        d = str(date or "")[:10]
+        try:
+            db = Database.get_instance()
+            row = db.fetch_one(
+                "SELECT open_price,high_price,low_price,close_price FROM intraday_option_candles "
+                "WHERE symbol=? AND option_type=? AND ABS(strike_price-?)<0.01 "
+                "AND substr(bar_time,1,16)=? ORDER BY expiry_date DESC LIMIT 1",
+                [self.bt_symbol, str(option_type or "").upper(), float(strike or 0),
+                 f"{d} {clock[:5]}"])
+            if not row:
+                from utils.helpers import get_strike_step
+                step = float(get_strike_step(self.bt_symbol) or 50)
+                row = db.fetch_one(
+                    "SELECT open_price,high_price,low_price,close_price FROM intraday_option_candles "
+                    "WHERE symbol=? AND option_type=? AND ABS(strike_price-?)<=? "
+                    "AND substr(bar_time,1,16)=? ORDER BY ABS(strike_price-?) LIMIT 1",
+                    [self.bt_symbol, str(option_type or "").upper(), float(strike or 0),
+                     step, f"{d} {clock[:5]}", float(strike or 0)])
+        except Exception:
+            return None
+        if not row:
+            return None
+        try:
+            out = {k: float(row.get(k) or 0) for k in
+                   ("open_price", "high_price", "low_price", "close_price")}
+            if min(out.values()) <= 0:
+                return None
+            return {"open": out["open_price"], "high": out["high_price"],
+                    "low": out["low_price"], "close": out["close_price"]}
+        except Exception:
+            return None
+
     def _real_option_bar(self, date, strike, option_type):
         """OHLC of one concrete option contract from the Parquet lakehouse.
 
@@ -2748,6 +2830,10 @@ class BacktestEngine:
         clock are used (no look-ahead). Returns None honestly when no real
         data exists — never a modeled Black-Scholes/delta substitute.
         """
+        # Stored 5m option dataset wins when the route selected it: exclusive
+        # source (no bhavcopy/BS fallback) — spec "5M INTRADAY • 30D STORED".
+        if getattr(self, "_stored_5m", False) and self._intraday_bar():
+            return self._stored_5m_option_bar(date, strike, option_type)
         try:
             from core.services.option_lakehouse import query_option_ticks
             _d = str(date or "")[:10]
@@ -3396,6 +3482,27 @@ class BacktestEngine:
             return None
         clock = str(getattr(self, "_cur_bar_time", "") or "")
         want_close = bool(for_exit) and (clock >= "15:15" if clock else True)
+        # Spec §9: when the stored 5m option dataset is selected, query it
+        # EXCLUSIVELY (no EOD bhavcopy print). The clocked bar's OPEN is the
+        # honest T+1 open fill; CLOSE is used for exits at/after 15:15.
+        if getattr(self, "_stored_5m", False) and clock:
+            try:
+                db0 = Database.get_instance()
+                row0 = db0.fetch_one(
+                    "SELECT open_price, close_price FROM intraday_option_candles "
+                    "WHERE symbol=? AND option_type=? AND ABS(strike_price-?)<0.01 "
+                    "AND substr(bar_time,1,16)=? ORDER BY expiry_date DESC LIMIT 1",
+                    [self.bt_symbol, str(option_type or "").upper(), float(strike or 0),
+                     f"{d} {clock[:5]}"])
+                if row0:
+                    v0 = float(row0.get("close_price") if want_close else row0.get("open_price") or 0)
+                    if v0 <= 0:
+                        v0 = float(row0.get("open_price") or row0.get("close_price") or 0)
+                    if v0 > 0:
+                        return v0
+            except Exception:
+                pass
+            return None
         guard = self._contract_guard(d)
         if not guard:
             return None
@@ -3539,7 +3646,15 @@ class BacktestEngine:
                     live = LiveMarketData().get_option_ltp(self.bt_symbol, strike, option_type, _exp)
                 if live and float(live) > 0:
                     val = float(live)
-                    self.premium_cache[key] = val
+                    # Clock-aware cache for intraday bars: without this the
+                    # worker re-fetches a 12s LTP on EVERY 5m bar and blows
+                    # its 120s signal-check budget.
+                    if _intra and _ckey is not None:
+                        self._intraday_prem_cache[_ckey] = val
+                        if len(self._intraday_prem_cache) > 20000:
+                            self._intraday_prem_cache.clear()
+                    else:
+                        self.premium_cache[key] = val
                     return val
             except Exception:
                 pass
@@ -3611,14 +3726,28 @@ class BacktestEngine:
                 if len(self._intraday_prem_cache) > 20000:
                     self._intraday_prem_cache.clear()
             return float(val)
-        # Real live LTP fallback - only in live mode
-        if self.is_live:
+        # Real live LTP fallback. Worker paper checks set _allow_live_premium:
+        # is_live=False but a real LTP is still an HONEST price (never BS).
+        # Previously exit premium stayed None -> sentinel `entries` item ->
+        # `exits[-1]` IndexError / endless close loop = engine timeout/fail.
+        if self.is_live or bool(getattr(self, "_allow_live_premium", False)):
             try:
-                from core.services.live_market_data import LiveMarketData
-                live = LiveMarketData().get_option_ltp(self.bt_symbol, strike, option_type, getattr(self, 'bt_expiry', '') or '')
+                from core.services.contract_pricer import get_contract_ltps
+                _exp = str(getattr(self, "bt_expiry", "") or "")[:10]
+                _oc = (float(strike), str(option_type or "").upper())
+                _px = get_contract_ltps(self.bt_symbol, [_oc], _exp)
+                live = _px.get(_oc)
+                if not live:
+                    from core.services.live_market_data import LiveMarketData
+                    live = LiveMarketData().get_option_ltp(self.bt_symbol, strike, option_type, _exp)
                 if live and float(live) > 0:
                     val = float(live)
-                    self.premium_cache[key] = val
+                    if _intra and _ckey is not None:
+                        self._intraday_prem_cache[_ckey] = val
+                        if len(self._intraday_prem_cache) > 20000:
+                            self._intraday_prem_cache.clear()
+                    else:
+                        self.premium_cache[key] = val
                     return val
             except Exception:
                 pass
@@ -3757,8 +3886,22 @@ class BacktestEngine:
         except Exception:
             _ep = 0.0
         if _ep <= 0:
-            # No real price available - skip exit, mark trade as unclosed.
-            entries.append({"_skip_exit": True, "reason": reason, "date": exit_date})
+            # No real premium -> NEVER fabricate a fill. Record an explicit
+            # zero-PnL "unpriceable" exit so the entries/exits bookkeeping
+            # invariant holds. The old sentinel appended to `entries` caused
+            # `exits[-1]` IndexError and an endless `while len(exits) <
+            # len(entries)` loop (engine timeout/fail in live worker).
+            try:
+                _stamp = getattr(self, "_cur_bar_time", "") or getattr(self, "_exit_time", "15:14")
+            except Exception:
+                _stamp = ""
+            exits.append({
+                "date": exit_date, "strike": entry.get("strike", 0), "price": 0.0,
+                "quantity": qty, "exit_costs": {"total": 0.0}, "reason": "unpriceable",
+                "pnl": 0.0, "time": _stamp, "trigger": reason,
+                "prem_src": "no_data", "exit_status": "unpriceable",
+                "note": f"no real premium for exit ({reason}) - no fill booked",
+            })
             return
         # Floor at option tick size only. Never floor to spot-based levels:
         # SL/TP exits (e.g. 9.30 on a far-OTM option) must execute exactly,
@@ -4393,6 +4536,7 @@ class BacktestEngine:
         self._cur_bar_time = ""
         self._used_intraday_bars = False
         self._trailing_best = {}  # trade index -> best price seen (for trailing SL)
+        self._active_sl = {}      # trade index -> persisted dynamic TSL level
         self._prem_src_cache = {}
         self._expiry_guard_cache = {}  # date -> allowed expiry (strict contract map)
         # Data-honesty audit (24-11): kis premium ne real tick / DB / fake

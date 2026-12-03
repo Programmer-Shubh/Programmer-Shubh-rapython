@@ -897,7 +897,11 @@ def resolve_strategy_sltp(risk_management: dict, leg: dict = None,
                     return float(amt), u
             return 0.0, "rs"
 
+        # Spec §Dynamic TSL: explicit initial SL in POINTS wins over legacy
+        # daily_stop_loss / leg-level rupee cap; same in backtest and paper.
+        _fixed_sl, _trig, _step = dynamic_trail_config(rm)
         sl_amt, sl_unit = _pick([
+            (_fixed_sl, "pt"),
             (rm.get("daily_stop_loss_pct"), "pct"),
             (rm.get("daily_stop_loss"), rm.get("sl_unit") or "rs"),
             (lg.get("stop_loss"), "rs"),
@@ -929,6 +933,79 @@ def resolve_strategy_sltp(risk_management: dict, leg: dict = None,
         return sl_amt, sl_unit, tp_amt, tp_unit
     except Exception:
         return 0.0, "rs", 0.0, "rs"
+
+# ---------------- Dynamic trailing stop-loss (backtest == paper == tick) ------------
+def dynamic_trail_config(risk_management):
+    """Spec §Dynamic TSL: normalize the three saved risk fields.
+
+    fixed_sl_pts      : initial SL distance in premium points
+    trail_trigger_pts : favourable move needed to arm trailing
+    trail_step_pts    : step by which SL advances per further step of profit
+
+    Returns (fixed_sl_pts, trail_trigger_pts, trail_step_pts). All 0 = off.
+    Accepts strings ("20"), numbers and legacy aliases so old saved
+    strategies keep working."""
+    rm = risk_management if isinstance(risk_management, dict) else {}
+
+    def _num(*keys):
+        for k in keys:
+            v = rm.get(k)
+            if v in (None, ""):
+                continue
+            try:
+                f = float(v)
+                if f > 0:
+                    return f
+            except Exception:
+                pass
+        return 0.0
+
+    return (_num("fixed_sl_pts", "fixed_sl"),
+            _num("trail_trigger_pts", "trail_trigger"),
+            _num("trail_step_pts", "trail_step"))
+
+
+def next_trailing_sl(entry_price, best_price, is_buy, initial_sl,
+                     trigger_pts=0.0, step_pts=0.0, active_sl=None):
+    """Pure TSL state machine (one source for monitor, tick path and backtest).
+
+    BUY : SL tightens UP, SELL: SL tightens DOWN, never widens.
+    Favourable points = (best-entry) for BUY, (entry-best) for SELL.
+    At `trigger_pts` the SL moves to breakeven (entry); every further full
+    `step_pts` of favourable movement advances it by one step.
+    Returns (active_sl, favourable_pts, armed)."""
+    try:
+        entry = float(entry_price or 0)
+        best = float(best_price or 0)
+        init = float(initial_sl or 0)
+        trig = float(trigger_pts or 0)
+        step = max(float(step_pts or 0), 0.0)
+        if entry <= 0 or best <= 0 or trig <= 0:
+            return init, 0.0, False
+        fav = (best - entry) if is_buy else (entry - best)
+        if fav < trig:
+            return init, fav, False
+        steps = 1 + int((fav - trig) // step) if step > 0 else 1
+        locked = steps * step if step > 0 else 0.0
+        cand = (entry + locked) if is_buy else (entry - locked)
+        cand = max(0.05, cand)
+        if is_buy:
+            new_sl = max(init, float(active_sl or 0), cand)
+        else:
+            bounds = [cand]
+            _act = float(active_sl or 0)
+            if _act > 0:
+                bounds.append(_act)
+            if init > 0:
+                bounds.append(init)
+            new_sl = min(bounds)
+        return round(new_sl, 4), round(fav, 4), True
+    except Exception:
+        try:
+            return float(initial_sl or 0), 0.0, False
+        except Exception:
+            return 0.0, 0.0, False
+
 
 # ---------------- Forming (running) candle filter ----------------
 _TF_MINUTES = {"1m": 1, "3m": 3, "5m": 5, "10m": 10, "15m": 15, "30m": 30,

@@ -1651,6 +1651,13 @@ let _lastOpenTrdHTML = null;
         return ((m&&(m.note||m.error))||'Margin: n/a')+nkTxt;
     }catch(e){return 'Margin: n/a';}}
     function rSymsRestore(){try{const saved=JSON.parse(localStorage.getItem('rSyms')||'[]');if(!saved.length)return false;const b=document.getElementById('r-syms');if(!b)return false;let hit=false;b.querySelectorAll('input').forEach(i=>{i.checked=saved.includes(i.value);if(i.checked)hit=true;});return hit;}catch(e){return false;}}
+    // Spec §Dynamic TSL: UI form -> risk_management (backtest + paper workers + tick path)
+    function _tslRisk(){
+        const _n=id=>parseFloat(document.getElementById(id)?.value)||0;
+        return {fixed_sl_pts:_n('s-fixed-sl-pts'),
+                trail_trigger_pts:_n('s-trigger-pts'),
+                trail_step_pts:_n('s-trail-step')};
+    }
     function _unifiedBody(){
         // SINGLE source of truth: Trade Setup form (r-*) + multi-leg override + advanced extras
         const _syms=rSyms();
@@ -1686,7 +1693,7 @@ let _lastOpenTrdHTML = null;
         // use karta hai (index 13-15%, stock 30%) - wahi paper/live/scanner
         // use karte hain. Pehle yahan hardcoded 0.14 jata tha (index ka IV)
         // to stock options ka premium 5x chhota dikhta tha.
-        return {symbol:sym,symbols:_syms,start_date:s,end_date:e,indicators:indicators,entry_conditions:(window._stratEntryConds||[]),exit_conditions:(window._stratExitConds||[]),legs:legs,advanced:{allow_multi:true,trailing_sl:trailOn,trailing:trailOn?String(_trailStep):'Off',max_holding_bars:rType==='intraday'?0:(momentum>0?Math.max(5,20-momentum):20),strict_trend:(indicators||[]).some(i=>['adx','vwap','market_regime','combo_rsi_vwap_pcr'].includes(String(i.id||i).toLowerCase())),allow_intraday_time_exit:false,strike_selection:legs[0].strike_selection,otm_distance:legs[0].otm_distance||0,trade_mode:rType,timeframe:timeframe,early_exit_time:exitTime,expiry:legs[0].expiry||'weekly',entry_time:entryTime,exit_time:exitTime,momentum:momentum,no_reentry_after:document.getElementById('s-no-reentry')?.value,reentry_on_sl:document.getElementById('s-reentry-sl')?.value||'No Re-entry',reentry_on_tp:document.getElementById('s-reentry-tp')?.value||'RE ASAP',lock_profit_at:parseFloat(document.getElementById('s-lock-profit')?.value)||0,lock_profit:parseFloat(document.getElementById('s-lock-amount')?.value)||0,lock_profit_unit:'pt',dte:legs[0].dte||7,slippage_pct:qSlip,slippage:qSlip,data_mode:(document.getElementById('r-data-mode')?.value||'tick')},risk:{max_trades_per_day:mtd,daily_stop_loss:['rs','pt'].includes(slUnit)?sl:0,daily_take_profit:['rs','pt'].includes(tpUnit)?tp:0,daily_stop_loss_pct:slUnit==='pct'?sl:0,daily_take_profit_pct:tpUnit==='pct'?tp:0,sl_unit:slUnit,tp_unit:tpUnit,signal_lookback_days:slb}};
+        return {symbol:sym,symbols:_syms,start_date:s,end_date:e,indicators:indicators,entry_conditions:(window._stratEntryConds||[]),exit_conditions:(window._stratExitConds||[]),legs:legs,advanced:{allow_multi:true,trailing_sl:trailOn,trailing:trailOn?String(_trailStep):'Off',max_holding_bars:rType==='intraday'?0:(momentum>0?Math.max(5,20-momentum):20),strict_trend:(indicators||[]).some(i=>['adx','vwap','market_regime','combo_rsi_vwap_pcr'].includes(String(i.id||i).toLowerCase())),allow_intraday_time_exit:false,strike_selection:legs[0].strike_selection,otm_distance:legs[0].otm_distance||0,trade_mode:rType,timeframe:timeframe,early_exit_time:exitTime,expiry:legs[0].expiry||'weekly',entry_time:entryTime,exit_time:exitTime,momentum:momentum,no_reentry_after:document.getElementById('s-no-reentry')?.value,reentry_on_sl:document.getElementById('s-reentry-sl')?.value||'No Re-entry',reentry_on_tp:document.getElementById('s-reentry-tp')?.value||'RE ASAP',lock_profit_at:parseFloat(document.getElementById('s-lock-profit')?.value)||0,lock_profit:parseFloat(document.getElementById('s-lock-amount')?.value)||0,lock_profit_unit:'pt',dte:legs[0].dte||7,slippage_pct:qSlip,slippage:qSlip,data_mode:(document.getElementById('r-data-mode')?.value||'tick')},risk:{max_trades_per_day:mtd,daily_stop_loss:['rs','pt'].includes(slUnit)?sl:0,daily_take_profit:['rs','pt'].includes(tpUnit)?tp:0,daily_stop_loss_pct:slUnit==='pct'?sl:0,daily_take_profit_pct:tpUnit==='pct'?tp:0,sl_unit:slUnit,tp_unit:tpUnit,signal_lookback_days:slb,..._tslRisk()}};
     }
     async function runBacktest(opts){
         try{lhCheckMissing();}catch(e){}
@@ -2253,6 +2260,7 @@ let _lastOpenTrdHTML = null;
                 tp_unit:tpUnit,
                 max_trades_per_day:(function(){const v=parseInt(document.getElementById('s-mtd')?.value);return (isNaN(v)||v<=0)?-1:v;})(),
                 signal_lookback_days:parseInt(document.getElementById('r-slb')?.value)||0,
+                ..._tslRisk(),
             },
             status:'active',
             // Abhi-chalaya result bhi save ho (config match par) - Backtest Detail dobara run nahi karega
@@ -2403,7 +2411,7 @@ let _lastOpenTrdHTML = null;
     }
      document.getElementById('s-strike-type')?.addEventListener('change', e=>{document.getElementById('s-delta').classList.toggle('d-none', e.target.value!=='Delta'); scheduleAutoBT();});
     document.getElementById('s-index')?.addEventListener('change', ()=>{ try{_applyOptionBuyDefaults(false);}catch(e){} if(stratLegs.length) updatePayoff(); scheduleAutoBT(); });
-    ['r-order','r-strike','r-lots','r-type','s-sl','s-tp','r-mtd','s-mtd','r-slb','r-entry','r-exit','r-timeframe','r-start','r-end','s-momentum','s-trail','s-trail-step','s-lock-profit','s-lock-amount','s-reentry-sl','s-reentry-tp'].forEach(id=>{document.getElementById(id)?.addEventListener('change',()=>{try{updateRunSummary();}catch(e){} scheduleAutoBT();}); document.getElementById(id)?.addEventListener('input',()=>scheduleAutoBT());});
+    ['r-order','r-strike','r-lots','r-type','s-sl','s-tp','r-mtd','s-mtd','r-slb','r-entry','r-exit','r-timeframe','r-start','r-end','s-momentum','s-trail','s-trail-step','s-fixed-sl-pts','s-trigger-pts','s-lock-profit','s-lock-amount','s-reentry-sl','s-reentry-tp'].forEach(id=>{document.getElementById(id)?.addEventListener('change',()=>{try{updateRunSummary();}catch(e){} scheduleAutoBT();}); document.getElementById(id)?.addEventListener('input',()=>scheduleAutoBT());});
     document.getElementById('r-syms')?.addEventListener('change',()=>{try{_applyOptionBuyDefaults(false);}catch(e){} try{updateRunSummary();}catch(e){} scheduleAutoBT();});
     // Indicator inputs auto
     document.addEventListener('change',e=>{ if(e.target.closest('#q-ind-table')||e.target.id.startsWith('r-ind-')||e.target.id.startsWith('r-p-')){ try{updateRunSummary();}catch(_){} scheduleAutoBT(); } });
@@ -2645,6 +2653,13 @@ let _lastOpenTrdHTML = null;
                     // trailing stays server-side on the backend.
                 }catch(e){}
                 try{if(_rm.signal_lookback_days!=null)document.getElementById('r-slb').value=_rm.signal_lookback_days;}catch(e){}
+                // Spec §Dynamic TSL (UI hydration)
+                try{
+                    const _sd=document.getElementById('s-fixed-sl-pts'), _tg=document.getElementById('s-trigger-pts'), _sp=document.getElementById('s-trail-step');
+                    if(_sd&&_rm.fixed_sl_pts!=null)_sd.value=_rm.fixed_sl_pts;
+                    if(_tg&&_rm.trail_trigger_pts!=null)_tg.value=_rm.trail_trigger_pts;
+                    if(_sp&&_rm.trail_step_pts!=null)_sp.value=_rm.trail_step_pts;
+                }catch(e){}
             }catch(e){}
             if(s.legs)try{stratLegs=Array.isArray(s.legs)?s.legs:JSON.parse(s.legs);try{stratLegs.forEach(l=>{l.lots=l.lots||1;l.expiry=l.expiry||'weekly';l.strike_selection=l.strike_selection||'atm';l.otm_distance=l.otm_distance||0;});}catch(e){}renderLegs();}catch(e){}
             // Saved indicators khaali hon to table mat wipe karo (warna "No
@@ -3350,6 +3365,7 @@ let _lastOpenTrdHTML = null;
     }
     function posBadge(res){
         const ds=String((res&&res.data_source)||'').toLowerCase();
+        if(ds.includes('stored_5m')||ds.includes('5m intraday')||ds.includes('30d stored')) return '5M INTRADAY • 30D STORED';
         if(ds.includes('bhavcopy')||ds.includes('eod')) return 'EOD BHAVCOPY';
         if(ds.includes('tick')||ds.includes('parquet')) return 'TICK DATA';
         if(ds.includes('model')||ds.includes('bs')) return 'MODEL';
