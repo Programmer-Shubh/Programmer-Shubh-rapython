@@ -763,15 +763,30 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
             # print exists, so allow a REAL live chain/broker LTP to price the
             # entry (never a synthetic BS premium). Backtests don't set this.
             eng._allow_live_premium = True
+            # Live worker already enforces `_entry_window_ok_for` (outer);
+            # don't double-reject today's signals inside the engine on
+            # `entry_time_window` — that produced eval + no `_today_tl`.
+            eng._ignore_entry_time_window = True
             # NEXT-CANDLE execution + real deadline (spec): signal on closed
             # bar T, fill on T+1 open; engine must stop within worker budget.
-            eng._deadline = time.time() + 95
+            # Live 120s outer timeout: leave ~35s margin for trade_list
+            # assembly + leg matching. Prevents finnifty ce buy 120s
+            # TimeoutError when a cold DB / provider is slow.
+            eng._deadline = time.time() + 80
             try:
                 eng.bt_expiry = str((adv or {}).get("expiry_date") or "")
             except Exception:
                 pass
             eng._phase = "engine-run"
-            return eng.run(bars[-120:], sym, today, today,
+            # COUNTING + FILTERING FIX: `_in_range = cur_date >= start_date`.
+            # Passing start_date=today made `signals_evaluated=0` whenever no
+            # today bar was evaluated (warmup/prev-day bars dominated). Use
+            # first bar date for EVALUATION counting; `_today_tl` still
+            # filters actual entry_date == today. end_date stays today.
+            _eb = bars[-120:] if len(bars) > 120 else list(bars)
+            _eval_start = (str((_eb[0] or {}).get("trade_date") or today)[:10]
+                           if _eb else today)
+            return eng.run(_eb, sym, _eval_start, today,
                            inds if isinstance(inds, list) else [],
                            ent_c, ext_c, legs if isinstance(legs, list) else [],
                            adv, risk, is_live=False)

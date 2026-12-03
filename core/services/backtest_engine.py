@@ -941,7 +941,8 @@ class BacktestEngine:
                 # they are not silently mixed into "entry_gates" rejects.
                 if entry_sig:
                     _sig_clock = str(cur.get("bar_time", "") or "")[:5]
-                    if _sig_clock and not self._in_entry_window(_sig_clock):
+                    if (_sig_clock and not self._in_entry_window(_sig_clock)
+                            and not getattr(self, "_ignore_entry_time_window", False)):
                         if buy_sig or sell_sig:
                             try:
                                 self._n_sig_window_out += 1
