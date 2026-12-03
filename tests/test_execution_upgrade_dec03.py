@@ -72,6 +72,15 @@ def test_empty_timeout_error_is_diagnosable(monkeypatch):
     assert "engine timeout/fail after" in note and "TimeoutError" in note
 
 
+def test_need_more_than_unlimited_normalization():
+    assert ap._norm_need_more_than("unlimited") == -1
+    assert ap._norm_need_more_than("UNLIMITED") == -1
+    assert ap._norm_need_more_than(-1) == -1
+    assert ap._norm_need_more_than(None) == -1
+    assert ap._norm_need_more_than("garbage") == 0  # fail-closed, not unlimited
+    assert ap._norm_need_more_than(3) == 3
+
+
 def test_stored_5m_badge():
     assert data_source_badge({"data_source": "stored_5m_option"}) == "5M INTRADAY • 30D STORED"
 

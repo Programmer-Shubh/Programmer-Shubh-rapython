@@ -307,6 +307,24 @@ def _norm4(res):
     return fired, note, strike, price
 
 
+def _norm_need_more_than(need_more_than):
+    """`need_more_than=unlimited` / -1 / 'unlimited' / 'unbounded' / None ->
+    NO Nth-signal parity cap. `max_trades_per_day` (risk) still caps order
+    count; this only removes the backtest-parity `already paper-traded`
+    skip. Returns int >=0, or -1 for unlimited."""
+    if need_more_than in (None, "", "unlimited", "UNLIMITED", "Unlimited",
+                          "unbounded", "UNBOUNDED", "no_limit", "nolimit",
+                          "inf", "infinity", "max"):
+        return -1
+    try:
+        n = int(float(need_more_than))
+    except Exception:
+        # Non-numeric garbage is NOT silently treated as unlimited; keep
+        # fail-closed parity behavior for unknown values.
+        return 0
+    return -1 if n < 0 else n
+
+
 def _today_signal(sid, s, today, need_more_than=0):
     """True if the strategy's own indicators fire an entry dated TODAY on
     REAL history (backtest engine, same legs/config). Guards:
@@ -481,17 +499,24 @@ def _today_signal(sid, s, today, need_more_than=0):
         # backtest never had -> same strategy, different sample, 40% vs 86%.
         if _today_tl:
             _n_bt_today = len(_today_tl)
-            if int(need_more_than or 0) <= 0:
+            _nm = _norm_need_more_than(need_more_than)
+            # `need_more_than=unlimited`: no `already paper-traded` cap.
+            # `max_trades_per_day` in risk is enforced separately in
+            # place_for_strategy, so order count is still bounded.
+            _unlimited = _nm < 0
+            if not _unlimited and _nm == 0:
                 _st = _today_tl[0]
                 _sk, _sp = _paper_pick(_st)
                 return _sig_store(True, "aaj ka signal mila", _sk, _sp)
-            if _n_bt_today <= int(need_more_than or 0):
+            if not _unlimited and _n_bt_today <= _nm:
                 return _sig_store(False, f"aaj backtest me sirf {_n_bt_today} signal the, "
-                                         f"{int(need_more_than)} already paper-traded - naya signal nahi")
+                                         f"{_nm} already paper-traded - naya signal nahi")
+            _pick_idx = 0 if _unlimited else min(_nm, _n_bt_today - 1)
             try:
                 _times = sorted(str(t.get("entry_time") or "")[:5] for t in _today_tl
                                 if str(t.get("entry_time") or "").strip())
-                _nxt = _times[int(need_more_than)] if len(_times) > int(need_more_than) else ""
+                _nxt_idx = _pick_idx
+                _nxt = _times[_nxt_idx] if len(_times) > _nxt_idx else ""
                 import datetime as _dt3
                 _now_ist = (_dt3.datetime.utcnow() + _dt3.timedelta(hours=5, minutes=30)).strftime("%H:%M")
                 if _nxt and _now_ist < _nxt:
@@ -499,9 +524,10 @@ def _today_signal(sid, s, today, need_more_than=0):
                                              f"(parity: entry backtest ke time par hi)")
             except Exception:
                 pass
-            _st = _today_tl[int(need_more_than)]
+            _st = _today_tl[_pick_idx]
             _sk, _sp = _paper_pick(_st)
-            return _sig_store(True, f"aaj ka signal #{int(need_more_than) + 1} mila "
+            _nlabel = "unlimited" if _unlimited else str(_nm + 1)
+            return _sig_store(True, f"aaj ka signal #{_nlabel} mila "
                                 f"(backtest me {_n_bt_today})", _sk, _sp)
         # Lookback fallback: aaj ka signal na ho par pichhle N din me asli
         # signal bana ho AUR us par ab tak koi paper entry na hui ho to lagao
@@ -779,24 +805,28 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
         fired = []
         try:
             _today_tl = [t for t in tl if str(t.get("entry_date", ""))[:10] == today]
-            # Same parity gate as _today_signal: only consume today's Nth
-            # backtest signal, and only once its time has actually arrived.
-            if int(need_more_than or 0) > 0:
-                if len(_today_tl) <= int(need_more_than or 0):
-                    return None, (f"aaj backtest me sirf {len(_today_tl)} signal the, "
-                                  f"{int(need_more_than)} already paper-traded"), None, 0.0
+            # Same parity gate as _today_signal. `need_more_than=unlimited`
+            # removes the `already paper-traded` Nth cap; `max_trades_per_day`
+            # in risk still bounds total orders separately.
+            _nm = _norm_need_more_than(need_more_than)
+            _unlimited = _nm < 0
+            _ordered = sorted(_today_tl, key=lambda x: str(x.get("entry_time") or ""))
+            if not _unlimited and _nm > 0:
+                if len(_ordered) <= _nm:
+                    return None, (f"aaj backtest me sirf {len(_ordered)} signal the, "
+                                  f"{_nm} already paper-traded"), None, 0.0
                 try:
-                    _times = sorted(str(t.get("entry_time") or "")[:5] for t in _today_tl
-                                    if str(t.get("entry_time") or "").strip())
-                    _nxt = _times[int(need_more_than)] if len(_times) > int(need_more_than) else ""
+                    _times = [str(t.get("entry_time") or "")[:5] for t in _ordered
+                              if str(t.get("entry_time") or "").strip()]
+                    _nxt = _times[_nm] if len(_times) > _nm else ""
                     import datetime as _dt4
                     _now_ist = (_dt4.datetime.utcnow() + _dt4.timedelta(hours=5, minutes=30)).strftime("%H:%M")
                     if _nxt and _now_ist < _nxt:
                         return None, f"agla backtest signal {_nxt} par hai - abhi skip", None, 0.0
                 except Exception:
                     pass
-            _ordered = sorted(_today_tl, key=lambda x: str(x.get("entry_time") or ""))
-            _pick = _ordered[min(int(need_more_than or 0), len(_ordered) - 1)] if _ordered else None
+            _pick_idx = 0 if _unlimited else min(_nm, len(_ordered) - 1)
+            _pick = _ordered[_pick_idx] if _ordered else None
             _sig_strike = None
             _sig_price = 0.0
             if _pick:
@@ -1268,7 +1298,7 @@ def place_for_strategy(sid, signal_check="daily", timeframe=None):
         if signal_check == "daily":
             try:
                 _fires, _why, _sig_strike, _sig_price = _norm4(
-                    _today_signal(sid, s, today, need_more_than=n_today_count))
+                    _today_signal(sid, s, today, need_more_than=_norm_need_more_than(-1)))
             except Exception as _ge:
                 return {"placed": placed,
                         "notes": [f"{s.get('name')}: signal-check crash - skipped ({str(_ge)[:80]})"]}
@@ -1277,7 +1307,7 @@ def place_for_strategy(sid, signal_check="daily", timeframe=None):
         elif signal_check == "intraday":
             try:
                 _fired, _why, _sig_strike, _sig_price = _norm4(_intraday_signal(
-                    sid, s, today, need_more_than=n_today_count, timeframe=timeframe))
+                    sid, s, today, need_more_than=_norm_need_more_than(-1), timeframe=timeframe))
             except Exception as _ge:
                 return {"placed": placed,
                         "notes": [f"{s.get('name')}: live signal-check crash - skipped ({str(_ge)[:80]})"]}
