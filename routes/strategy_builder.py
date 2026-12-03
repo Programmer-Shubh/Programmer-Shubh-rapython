@@ -1232,6 +1232,15 @@ def _seed_option_data_bounded(start_date, end_date, symbols, max_days=3):
 def _run_backtest_core(req: BacktestRequest, progress_cb=None):
     import time as _t0m, hashlib, json
     _t0 = _t0m.time()
+    # Worker deadline (auto-paper daily gate): stop expensive data fetches
+    # before they eat the whole budget. Interactive runs have no deadline.
+    try:
+        _worker_dl = float((req.advanced or {}).get("_worker_deadline") or 0)
+    except Exception:
+        _worker_dl = 0.0
+
+    def _worker_over(margin_s=0.0):
+        return bool(_worker_dl and _t0m.time() + float(margin_s or 0) >= _worker_dl)
     # Algotest-like instant: result cache keyed by request hash (10min TTL).
     # Use the SAME hasher as run_backtest_async (_bt_req_hash) so the two
     # layers always agree on the cache key (otherwise repeat clicks never hit).
@@ -1305,7 +1314,7 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
             # BSE indices (SENSEX/BANKEX) NSE bhavcopy me kabhi nahi aate —
             # unke liye network fetch mat karo (warna har click 60s+ hang).
             _missing_nse = [s for s in _missing if s not in _BSE_INDEX_SYMBOLS]
-            if _missing_nse:
+            if _missing_nse and not _worker_over(20.0):
                 _seed = _seed_option_data_bounded(start_date, end_date,
                                                   _missing_nse, 3)
                 if _seed.get("still_running"):
@@ -1565,7 +1574,8 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
         # ka fetch-time ~4x kam. Engine runs serial hi rehte hain (GIL/DB-safe).
         # Results same - sirf fetch parallel, koi signal logic nahi badalta.
         _pre15 = {}
-        if timeframe in ("1m", "5m", "15m", "30m", "1h") and len(_syms) > 1:
+        if (timeframe in ("1m", "5m", "15m", "30m", "1h") and len(_syms) > 1
+                and not _worker_over(15.0)):
             try:
                 from concurrent.futures import ThreadPoolExecutor as _TPE
                 def _one(_s):
@@ -1608,7 +1618,7 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
                             _needY.append(_s)
                     except Exception:
                         pass
-            if _needY:
+            if _needY and not _worker_over(15.0):
                 try:
                     from concurrent.futures import ThreadPoolExecutor as _TPE2
                     def _oneY(_s):

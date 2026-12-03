@@ -50,6 +50,28 @@ def test_live_candle_builder_hides_forming_bar(monkeypatch):
     assert lcb.bar_close_ready("5m") in (True, False)  # pure helper, no crash
 
 
+def test_empty_timeout_error_is_diagnosable(monkeypatch):
+    """concurrent.futures.TimeoutError has empty str(); User Log must not
+    show just 'engine timeout/fail: -'."""
+    import concurrent.futures as cf
+    ap._INTRA_CACHE.clear()
+    monkeypatch.setattr(ap, "_INTRA_CACHE", {})
+    monkeypatch.setattr("core.services.backtest_engine.BacktestEngine.run",
+                        lambda *a, **k: (_ for _ in ()).throw(cf.TimeoutError()))
+    import core.services.live_candle_builder as _lcb
+    bars = [{"trade_date": "2026-12-03", "bar_time": f"{9 + i // 12:02d}:{(i % 12) * 5:02d}",
+             "open_price": 100, "high_price": 101, "low_price": 99, "close_price": 100,
+             "volume": 10} for i in range(40)]
+    monkeypatch.setattr(_lcb, "get_bars", lambda sym, tf, **k: bars)
+    s = {"id": 7, "symbol": "NIFTY",
+         "legs": json.dumps([{"option_type": "CE", "transaction": "buy", "lots": 1}]),
+         "indicators": "[]", "risk_management": "{}",
+         "advanced_options": json.dumps({"trade_mode": "intraday", "timeframe": "5m"})}
+    fired, note, _, _ = ap._intraday_signal(7, s, "2026-12-03")
+    assert fired is None
+    assert "engine timeout/fail after" in note and "TimeoutError" in note
+
+
 def test_stored_5m_badge():
     assert data_source_badge({"data_source": "stored_5m_option"}) == "5M INTRADAY • 30D STORED"
 

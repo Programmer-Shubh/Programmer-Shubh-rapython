@@ -121,6 +121,15 @@ class BacktestEngine:
             self._used_intraday_bars = False
         self._trade_mode = str(advanced_options.get("trade_mode") or "").lower()
         self._advanced = advanced_options
+        # Worker deadline can arrive via advanced options (daily gate calls
+        # _run_backtest_core, which builds its own engine) as well as via the
+        # direct attribute set by the live worker.
+        try:
+            _wd = float(advanced_options.get("_worker_deadline") or 0)
+            if _wd > time.time():
+                self._deadline = _wd
+        except Exception:
+            pass
         # Spec §Dynamic TSL: risk-level trailing fields (fixed_sl_pts /
         # trail_trigger_pts / trail_step_pts) travel with the saved strategy.
         self._risk_config = risk_management if isinstance(risk_management, dict) else {}
@@ -279,7 +288,7 @@ class BacktestEngine:
         # Production VIX fallback: fetch latest India VIX from NSE if static
         # file is missing/stale (Render free tier = no persistent data dir).
         _vix_latest = None
-        if vix_max > 0 and not vix_data:
+        if vix_max > 0 and not vix_data and not self._deadline_reached():
             try:
                 import urllib.request as _ur, json as _vjson
                 _ur_headers = {"User-Agent": "Mozilla/5.0"}
@@ -305,7 +314,7 @@ class BacktestEngine:
         # Yahoo VIX history path completely REMOVED (user request): VIX values
         # yahan sirf NSE official archive se aate hain (INDIAVIX - ind_close_all).
         # Na mile to filter no-op (never fabricated 15.0).
-        if vix_max > 0 and not vix_data:
+        if vix_max > 0 and not vix_data and not self._deadline_reached():
             try:
                 from core.services.historical_fetcher import _fetch_nseindex_historical as _fnx
                 _vrows = _fnx("INDIAVIX", start_date, end_date) or []
@@ -3601,6 +3610,53 @@ class BacktestEngine:
             pass
         return None
 
+    def _deadline_reached(self, margin_s=0.0):
+        """True when this worker's wall-clock budget is used up (or nearly)."""
+        try:
+            dl = float(getattr(self, "_deadline", 0) or 0)
+            return dl > 0 and (time.time() + float(margin_s or 0)) >= dl
+        except Exception:
+            return False
+
+    def _live_contract_cached(self, strike, option_type, side="e"):
+        """Real LTP per contract, fetched ONCE per engine run.
+
+        Per-bar fetching of a 12s-tier network LTP for every 5m bar was the
+        root cause of `engine timeout/fail`. Cache by contract, cap the
+        number of network hits, and never run while the deadline is near."""
+        if self._deadline_reached(4.0):
+            return None
+        try:
+            sym = str(self.bt_symbol or "").upper()
+            key = (sym, str(getattr(self, "_cur_bar_time", "") or "").split(" ")[0],
+                   float(strike), str(option_type or "").upper())
+        except Exception:
+            return None
+        cache = getattr(self, "_live_cache", None)
+        if cache is None:
+            cache = {}
+            self._live_cache = cache
+        if key in cache:
+            return cache[key]
+        budget = int(getattr(self, "_live_fetch_budget", 0) or 0)
+        if getattr(self, "_live_fetch_used", 0) >= max(1, budget or 12):
+            return None
+        try:
+            self._live_fetch_used = int(getattr(self, "_live_fetch_used", 0)) + 1
+            from core.services.contract_pricer import get_contract_ltps
+            _exp = str(getattr(self, "bt_expiry", "") or "")[:10]
+            _oc = (float(strike), str(option_type or "").upper())
+            _px = get_contract_ltps(self.bt_symbol, [_oc], _exp)
+            live = _px.get(_oc)
+            if not live:
+                from core.services.live_market_data import LiveMarketData
+                live = LiveMarketData().get_option_ltp(self.bt_symbol, strike, option_type, _exp)
+            val = float(live) if live and float(live) > 0 else None
+        except Exception:
+            val = None
+        cache[key] = val
+        return val
+
     def _entry_premium(self, date, spot, strike, option_type):
         key = f"{date}_{strike}_{option_type}_e"
         _intra = self._intraday_bar()
@@ -3635,20 +3691,14 @@ class BacktestEngine:
         # same-day bhavcopy print — a real broker/chain LTP is honest, not a
         # fabricated BS premium). Backtests never set this flag, so they stay
         # strictly historical.
-        if self.is_live or bool(getattr(self, "_allow_live_premium", False)):
+        if (self.is_live or bool(getattr(self, "_allow_live_premium", False))) \
+                and not self._deadline_reached(4.0):
             try:
-                from core.services.contract_pricer import get_contract_ltps
-                _exp = str(getattr(self, "bt_expiry", "") or "")[:10]
-                _px = get_contract_ltps(self.bt_symbol, [(float(strike), str(option_type).upper())], _exp)
-                live = _px.get((float(strike), str(option_type).upper()))
-                if not live:
-                    from core.services.live_market_data import LiveMarketData
-                    live = LiveMarketData().get_option_ltp(self.bt_symbol, strike, option_type, _exp)
-                if live and float(live) > 0:
-                    val = float(live)
-                    # Clock-aware cache for intraday bars: without this the
-                    # worker re-fetches a 12s LTP on EVERY 5m bar and blows
-                    # its 120s signal-check budget.
+                _lv = self._live_contract_cached(strike, option_type, "e")
+                if _lv and _lv > 0:
+                    val = float(_lv)
+                    # Clock-aware cache for intraday bars + per-contract
+                    # reuse: no 12s network re-fetch on EVERY 5m bar.
                     if _intra and _ckey is not None:
                         self._intraday_prem_cache[_ckey] = val
                         if len(self._intraday_prem_cache) > 20000:
@@ -3730,18 +3780,12 @@ class BacktestEngine:
         # is_live=False but a real LTP is still an HONEST price (never BS).
         # Previously exit premium stayed None -> sentinel `entries` item ->
         # `exits[-1]` IndexError / endless close loop = engine timeout/fail.
-        if self.is_live or bool(getattr(self, "_allow_live_premium", False)):
+        if (self.is_live or bool(getattr(self, "_allow_live_premium", False))) \
+                and not self._deadline_reached(4.0):
             try:
-                from core.services.contract_pricer import get_contract_ltps
-                _exp = str(getattr(self, "bt_expiry", "") or "")[:10]
-                _oc = (float(strike), str(option_type or "").upper())
-                _px = get_contract_ltps(self.bt_symbol, [_oc], _exp)
-                live = _px.get(_oc)
-                if not live:
-                    from core.services.live_market_data import LiveMarketData
-                    live = LiveMarketData().get_option_ltp(self.bt_symbol, strike, option_type, _exp)
-                if live and float(live) > 0:
-                    val = float(live)
+                _lv = self._live_contract_cached(strike, option_type, "c")
+                if _lv and _lv > 0:
+                    val = float(_lv)
                     if _intra and _ckey is not None:
                         self._intraday_prem_cache[_ckey] = val
                         if len(self._intraday_prem_cache) > 20000:

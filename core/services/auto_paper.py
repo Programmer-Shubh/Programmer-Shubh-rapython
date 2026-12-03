@@ -423,7 +423,10 @@ def _today_signal(sid, s, today, need_more_than=0):
                 inds = []
             req.indicators = inds if isinstance(inds, list) else []
             req.legs = legs if isinstance(legs, list) else []
-            req.advanced = adv
+            req.advanced = dict(adv or {})
+            # Cooperative deadline reaches the engine inside _run_backtest_core
+            # too (not only direct runs), so daily gate cannot hang silently.
+            req.advanced["_worker_deadline"] = time.time() + 150
             req.risk = risk
             # BACKTEST == PAPER: saved custom conditions MUST reach the same
             # engine branch (pehle yahan [] tha -> alag signal logic).
@@ -436,10 +439,14 @@ def _today_signal(sid, s, today, need_more_than=0):
         # burning CPU/network and piled up every cycle. Explicit executor +
         # non-blocking shutdown + cooperative BacktestEngine._deadline.
         _ex = _cf.ThreadPoolExecutor(max_workers=1)
+        _t0 = time.time()
         try:
             res = _ex.submit(_run).result(timeout=180)
         except Exception as e:
-            return _sig_store(False, f"engine timeout/fail: {e}"[:100])
+            # TimeoutError() has an EMPTY str() - old logs only showed
+            # "engine timeout/fail: -". Report elapsed + exception type.
+            return _sig_store(False, f"engine timeout/fail after {time.time()-_t0:.0f}s "
+                              f"({type(e).__name__} {str(e)[:40]})"[:100])
         finally:
             _ex.shutdown(wait=False, cancel_futures=True)
         try:
@@ -719,9 +726,13 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
         ent_c = _load_conds(s, "entry_conditions")
         ext_c = _load_conds(s, "exit_conditions")
 
+        _engine_holder = {}
+
         def _run():
             from core.services.backtest_engine import BacktestEngine
             eng = BacktestEngine(is_live=False)
+            _engine_holder["eng"] = eng
+            eng._phase = "engine-init"
             # Paper signal check on TODAY's live bars: no same-day bhavcopy
             # print exists, so allow a REAL live chain/broker LTP to price the
             # entry (never a synthetic BS premium). Backtests don't set this.
@@ -733,6 +744,7 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
                 eng.bt_expiry = str((adv or {}).get("expiry_date") or "")
             except Exception:
                 pass
+            eng._phase = "engine-run"
             return eng.run(bars[-120:], sym, today, today,
                            inds if isinstance(inds, list) else [],
                            ent_c, ext_c, legs if isinstance(legs, list) else [],
@@ -741,10 +753,16 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
         import concurrent.futures as _cf
         # Real timeout (no shutdown(wait=True) trap), see daily gate above.
         _ex = _cf.ThreadPoolExecutor(max_workers=1)
+        _t0 = time.time()
         try:
             res = _ex.submit(_run).result(timeout=120)
         except Exception as e:
-            return None, (f"engine timeout/fail: {e}"[:100]), None, 0.0
+            _eng = _engine_holder.get("eng")
+            _ph = str(getattr(_eng, "_phase", "") or "")
+            _dl = bool(getattr(_eng, "_deadline_hit", False))
+            return None, (f"engine timeout/fail after {time.time()-_t0:.0f}s "
+                          f"({_ph}{' deadline' if _dl else ''}, "
+                          f"{type(e).__name__} {str(e)[:35]})"[:100]), None, 0.0
         finally:
             _ex.shutdown(wait=False, cancel_futures=True)
         try:
@@ -819,7 +837,26 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
                 _istnow = ""
             return fired, (f"{len(fired)} leg(s) fired on {_tf0} "
                            f"(signal T-close {_sig_clock} -> entry T+1 open {_istnow})"), _sig_strike, _sig_price
-        return None, f"no {_tf0} signal right now", None, 0.0
+        # Diagnostic note: ab "no signal" ke saath bars / evaluated / rejection
+        # reasons bhi dikhte hain — bank nifty ce buy jaise strategies ke liye
+        # pata chalta hai ki data nahi, signal nahi ya entry-window band hai.
+        _why = []
+        try:
+            _mt = ((res or {}).get("metrics") or {})
+            _ev = _mt.get("signals_evaluated")
+            if _ev is not None:
+                _why.append(f"eval={_ev}")
+            _rj = _mt.get("rejected") or (res or {}).get("rejected") or {}
+            if isinstance(_rj, dict):
+                _top = sorted(_rj.items(), key=lambda kv: -float(kv[1] or 0))[:2]
+                _why += [f"{k}:{v}" for k, v in _top]
+        except Exception:
+            pass
+        _dl = bool(getattr(_engine_holder.get("eng"), "_deadline_hit", False))
+        if _dl:
+            _why.append("engine deadline reached")
+        return None, (f"no {_tf0} signal right now"
+                      + (f" ({len(bars)} bars, {'; '.join(_why)})" if _why else "")), None, 0.0
     except Exception as e:
         return None, (f"signal-check fail: {e}"[:120]), None, 0.0
 
