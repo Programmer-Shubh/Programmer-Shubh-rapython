@@ -495,7 +495,8 @@ def auto_rollover_expired():
     try:
         db = Database.get_instance()
         rows = db.fetch_all(
-            "SELECT id, symbol, end_date FROM strategies WHERE status='active'"
+            "SELECT id, symbol, end_date, legs, advanced_options "
+            "FROM strategies WHERE status='active'"
         )
         today = _ist_today()
         from datetime import datetime as _dt, timedelta as _td
@@ -504,13 +505,41 @@ def auto_rollover_expired():
         for r in rows or []:
             try:
                 end = str(r.get("end_date") or "")[:10]
-                if not end or end > _roll_cutoff:
+                # CRITICAL: saved `end_date` can be AFTER leg.expiry_date
+                # (e.g. end_date=2026-12-07 but leg.expiry_date=2026-12-03).
+                # Expired CONTRACT expiry must trigger rollover too, not just
+                # strategy end_date. On Dec 04 `_intraday_signal` used expired
+                # `eng.bt_expiry=2026-12-03` -> no real SENSEX data / losses.
+                _leg_end = ""
+                try:
+                    _lraw = r.get("legs")
+                    _l = json.loads(_lraw) if isinstance(_lraw, str) else (_lraw or [])
+                    for _leg in (_l if isinstance(_l, list) else []):
+                        _le = str((_leg or {}).get("expiry_date") or "").strip()[:10]
+                        if _le and (not _leg_end or _le < _leg_end):
+                            _leg_end = _le
+                except Exception:
+                    _leg_end = ""
+                _effective_end = min([x for x in (end, _leg_end) if x]) if (end or _leg_end) else ""
+                if not _effective_end or _effective_end > _roll_cutoff:
                     continue
                 new_end = next_weekly_expiry(r.get("symbol") or "")
                 if new_end and new_end > today:
+                    import json as _js
+                    _new_legs = _rolled_legs(r.get("legs") or "[]", new_end)
+                    try:
+                        _adv = _js.loads(r.get("advanced_options") or "{}") or {}
+                        if isinstance(_adv, dict):
+                            _aexp = str(_adv.get("expiry_date") or "").strip()[:10]
+                            if not _aexp or _aexp <= today:
+                                _adv["expiry_date"] = new_end
+                        _new_adv = _js.dumps(_adv)
+                    except Exception:
+                        _new_adv = r.get("advanced_options") or "{}"
                     db.execute(
-                        "UPDATE strategies SET end_date=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        [new_end, r["id"]],
+                        "UPDATE strategies SET end_date=?, legs=?, advanced_options=?, "
+                        "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        [new_end, _new_legs, _new_adv, r["id"]],
                     )
                     n += 1
             except Exception:
@@ -1243,7 +1272,19 @@ def _norm_exp(exp: str) -> str:
 
 
 def next_weekly_expiry(symbol: str = "") -> str:
-    """Next live weekly expiry (NSE when reachable, else today+7 IST)."""
+    """Next REAL live weekly expiry (with 2-day roll), not stale today.
+
+    Previously this read `_nse_map` and only checked `exp >= today`, then
+    fell back to `today+7`. On expiry day that can keep an expired
+    `leg.expiry_date` or pick a phantom SENSEX date. Use the same
+    `resolve_weekly_expiry` routing as live order/paper placement."""
+    try:
+        from core.services.contract_pricer import resolve_weekly_expiry
+        v = resolve_weekly_expiry((symbol or "").upper())
+        if v and v >= _ist_today():
+            return v
+    except Exception:
+        pass
     try:
         from core.services.contract_pricer import _nse_map
         exp, _m = _nse_map((symbol or "").upper())
@@ -1259,20 +1300,65 @@ def next_weekly_expiry(symbol: str = "") -> str:
         return ""
 
 
+def _rolled_legs(legs_raw, new_end):
+    """Roll saved leg.expiry_date to next real expiry. Expired/empty
+    dates cannot survive rollover and feed the backtest `_intraday_signal`
+    `eng.bt_expiry`. Non-weekly (monthly) expiries are not silently flipped."""
+    import json as _js
+    today = _ist_today()
+    try:
+        legs = _js.loads(legs_raw) if isinstance(legs_raw, str) else list(legs_raw or [])
+    except Exception:
+        legs = []
+    if not isinstance(legs, list):
+        return legs_raw if isinstance(legs_raw, str) else (legs_raw or [])
+    for leg in legs:
+        if not isinstance(leg, dict):
+            continue
+        try:
+            _exp = str(leg.get("expiry_date") or "").strip()[:10]
+            _mode = str(leg.get("expiry") or "weekly").lower()
+            if _mode not in ("monthly",):
+                leg["expiry"] = _mode or "weekly"
+            if not _exp or _exp <= today:
+                leg["expiry_date"] = new_end
+        except Exception:
+            continue
+    try:
+        return _js.dumps(legs)
+    except Exception:
+        return legs_raw
+
+
 def rollover_strategy(strat_id: int):
     """Shift an expired strategy to the next weekly expiry so paper/live
     trading keeps running. Returns new end_date or ''."""
     try:
         db = Database.get_instance()
-        row = db.fetch_one("SELECT symbol, end_date FROM strategies WHERE id=?", [strat_id])
+        row = db.fetch_one(
+            "SELECT symbol, end_date, legs, advanced_options FROM strategies WHERE id=?",
+            [strat_id])
         if not row:
             return ""
         new_end = next_weekly_expiry(row.get("symbol") or "")
         if not new_end:
             return ""
+        import json as _js
+        _new_legs = _rolled_legs(row.get("legs") or "[]", new_end)
+        # Roll advanced_options.expiry_date too (single-leg paper reads it).
+        try:
+            _adv = _js.loads(row.get("advanced_options") or "{}") or {}
+            if isinstance(_adv, dict):
+                _aexp = str(_adv.get("expiry_date") or "").strip()[:10]
+                if not _aexp or _aexp <= _ist_today():
+                    _adv["expiry_date"] = new_end
+            _new_adv = _js.dumps(_adv)
+        except Exception:
+            _new_adv = row.get("advanced_options") or "{}"
         db.execute(
-            "UPDATE strategies SET end_date=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            [new_end, strat_id],
+            "UPDATE strategies SET end_date=?, legs=?, advanced_options=?, "
+            "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            [new_end, _new_legs, _new_adv, strat_id],
         )
         return new_end
     except Exception:

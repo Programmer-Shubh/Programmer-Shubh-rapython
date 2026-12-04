@@ -505,12 +505,25 @@ def place_trade(req: TradeRequest):
                 from core.models.database import Database as _DB
                 from datetime import datetime as _dt, timedelta as _td, timezone as _tz
                 _srow = _DB.get_instance().fetch_one(
-                    "SELECT name, end_date FROM strategies WHERE id=?", [req.strategy_id]
+                    "SELECT name, end_date, legs FROM strategies WHERE id=?", [req.strategy_id]
                 )
                 if _srow:
                     _end = str(_srow.get("end_date") or "")[:10]
                     _today = _dt.now(_tz(_td(hours=5, minutes=30))).strftime("%Y-%m-%d")
-                    if _end and _end < _today:
+                    # Roll not just on strategy end_date but on expired
+                    # saved `leg.expiry_date` (SENSEX 2026-12-03 on Dec 04).
+                    _leg_exp = ""
+                    try:
+                        import json as _js_rol
+                        _lraw = _srow.get("legs")
+                        _l = _js_rol.loads(_lraw) if isinstance(_lraw, str) else (_lraw or [])
+                        for _leg in (_l if isinstance(_l, list) else []):
+                            _le = str((_leg or {}).get("expiry_date") or "").strip()[:10]
+                            if _le and (not _leg_exp or _le < _leg_exp):
+                                _leg_exp = _le
+                    except Exception:
+                        _leg_exp = ""
+                    if (_end and _end < _today) or (_leg_exp and _leg_exp < _today):
                         from routes.strategies import rollover_strategy as _roll
                         _rolled_to = _roll(req.strategy_id) or ""
             except Exception:

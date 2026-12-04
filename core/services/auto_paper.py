@@ -370,6 +370,8 @@ def _today_signal(sid, s, today, need_more_than=0):
             legs = []
         if not legs:
             return False, "no legs", None, 0.0
+        # Roll expired saved leg.expiry_date before backtest pricing.
+        legs = _roll_legs_for_engine(legs, sym, today)
         # Per-day signal cache (same config): worker/heartbeat har pass me
         # 60-din backtest dobara na chalaye (timeout pressure + CPU). 30 min TTL.
         try:
@@ -623,6 +625,36 @@ def _legs_for_backtest_trade(t, legs):
         return [dict(l) for l in (legs or [])], False
 
 
+def _roll_legs_for_engine(legs, sym, today):
+    """Roll expired `leg.expiry_date` to next REAL expiry before backtest.
+
+    `_intraday_signal` passed `legs[0].expiry_date` straight into
+    BacktestEngine. Saved `2026-12-03` on Dec 04 => `eng.bt_expiry`
+    expired contract -> no data/no real premium. `order_expiry` applies
+    the same 2-day roll as live order routing. Also sanitize `end_date`
+    not needed here."""
+    try:
+        import json as _js_rl
+        _legs = _js_rl.loads(_js_rl.dumps(legs)) if legs else []
+    except Exception:
+        _legs = []
+    try:
+        from core.services.symbol_resolver import order_expiry as _oexp
+        _t = str(today or "")[:10]
+        _s = str(sym or "").upper()
+        for leg in (_legs if isinstance(_legs, list) else []):
+            if not isinstance(leg, dict):
+                continue
+            _exp = str(leg.get("expiry_date") or "").strip()[:10]
+            if _exp and _exp <= _t:
+                leg["expiry_date"] = _oexp(_s, _exp) or ""
+            elif not _exp:
+                leg["expiry_date"] = _oexp(_s, "weekly") or ""
+    except Exception:
+        pass
+    return _legs
+
+
 def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
     """Live bar signal check on the strategy's OWN timeframe (5m/15m/1h):
     runs the strategy's own indicators on fresh intraday bars and returns the
@@ -720,6 +752,8 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
             return None, "no legs", None, 0.0
         if any(str(l.get("option_type", "")).upper() == "AUTO" for l in legs):
             return None, "AUTO legs need manual direction", None, 0.0
+        # Roll expired `leg.expiry_date` before engine pricing + leg match.
+        legs = _roll_legs_for_engine(legs, sym, today)
         try:
             adv = _js.loads(s.get("advanced_options") or "{}")
         except Exception:
@@ -1041,7 +1075,10 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
             try:
                 from utils.helpers import check_min_premium as _cmp_auto
                 from core.services.contract_pricer import get_contract_ltp as _gcl_auto, resolve_expiry_hint as _reh_auto
-                _exp_auto = _reh_auto(sym, str(leg.get("expiry") or "weekly")) or str(leg.get("expiry") or "weekly")
+                # Saved leg.expiry_date (expired 2026-12-03) is snapped/rolled;
+                # empty + 'weekly' uses live weekly. Never trade expired contract.
+                _leg_exp = str(leg.get("expiry_date") or leg.get("expiry") or "weekly").strip()
+                _exp_auto = _reh_auto(sym, _leg_exp) or _leg_exp
                 _px_auto = float(_gcl_auto(sym, float(strike or 0), opt, _exp_auto, fresh=True) or 0)
                 if _px_auto > 0:
                     _merr_auto = _cmp_auto(_px_auto, opt)
@@ -1059,7 +1096,7 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                     _lreq = LiveOrderRequest(
                         symbol=sym, option_type=opt, transaction_type=txn,
                         quantity=max(1, int(leg.get("lots") or 1)),
-                        strike=float(strike or 0), expiry=str(leg.get("expiry") or ""),
+                        strike=float(strike or 0), expiry=str(leg.get("expiry_date") or leg.get("expiry") or ""),
                         stop_loss=sl, take_profit=tp, sl_unit=sl_u, tp_unit=tp_u,
                         trade_type="intraday",
                         strategy_id=int(sid or 0), dry_run=False)
@@ -1081,7 +1118,8 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                     continue
             req = TradeRequest(
                 symbol=sym, option_type=opt, strike=float(strike),
-                expiry="", date=today, transaction_type=txn,
+                expiry=str(leg.get("expiry_date") or leg.get("expiry") or ""), date=today,
+                transaction_type=txn,
                 quantity=max(1, int(leg.get("lots") or 1)),
                 stop_loss=sl, take_profit=tp,
                 sl_unit=sl_u, tp_unit=tp_u,
