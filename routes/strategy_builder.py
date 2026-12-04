@@ -1877,7 +1877,7 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
             # Hard 60s UX budget: engine cooperatively stops before wall-clock
             # timeout; async wrapper still returns partial result at 55s.
             if _worker_dl > 0:
-                engine._deadline = max(time.time() + 1, _worker_dl - 5.0)
+                engine._deadline = max(_t0m.time() + 1, _worker_dl - 5.0)
             # Intraday bars: option premium PER-BAR model se aata hai (daily
             # DB option rows = din ke open/high/low/close => look-ahead +
             # frozen premium; isi wajah se har trade 5 min me target par
