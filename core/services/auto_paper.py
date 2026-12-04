@@ -181,8 +181,16 @@ def run_once(min_interval=_MIN_INTERVAL, market_hours=True):
         tm = TradeModel()
         today = _ist_today()
         try:
+            # STRICT TIMEFRAME ROUTING (spec): daily-worker ONLY daily /
+            # multi-day. Intraday hard-blocked at DB query level AND in
+            # `_one`. live-worker has EXCLUSIVE ownership of intraday
+            # (1m/3m/5m/15m/30m/1h). No duplicate engine-runs / overlap.
+            _intra_sql = ",".join("'" + t + "'" for t in
+                                  ("1m", "3m", "5m", "15m", "30m", "1h"))
             rows = db.fetch_all(
-                "SELECT * FROM strategies WHERE status='active' ORDER BY updated_at DESC"
+                "SELECT * FROM strategies WHERE status='active' "
+                "AND NOT (LOWER(COALESCE(timeframe,'daily')) IN (" + _intra_sql + ")) "
+                "ORDER BY updated_at DESC"
             )
         except Exception:
             return {"placed": [], "skipped": "no-strategies-table"}
@@ -191,11 +199,12 @@ def run_once(min_interval=_MIN_INTERVAL, market_hours=True):
         # pass minutes lag karta tha ("daily trade late").
         def _one(_s):
             try:
-                # Per-strategy TIMEFRAME AUTHORITY (single source of truth):
-                # saved 5m/15m/1d hi use karo — koi silent fallback nahi.
                 from utils.helpers import resolve_timeframe as _rt, is_intraday_timeframe as _iit
                 _tf = _rt(_s.get("advanced_options"), _s.get("timeframe"))
-                _gate = "intraday" if _iit(_tf) else "daily"
+                if _iit(_tf):
+                    return {"placed": [],
+                            "notes": [f"daily-worker intraday {_tf} hard-blocked; live-worker owns it - skipped"]}
+                _gate = "daily"   # daily-worker never calls engine-run for intraday
                 return place_for_strategy(_s.get("id"), signal_check=_gate, timeframe=_tf)
             except Exception as _e:
                 return {"placed": [], "notes": [f"signal-check crash: {str(_e)[:100]}"]}
@@ -661,7 +670,62 @@ def _roll_legs_for_engine(legs, sym, today):
     return _legs
 
 
-def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
+_LIVE_TIMEOUT_S = 5.0
+_LIVE_MAX_BARS = 100
+
+
+def _ensure_option_subscriptions(sym, nearby=2):
+    """SPEC no_real_option_premium fix.
+
+    Pre-subscribe ATM + nearby OTM CE/PE for active underlying on fyers_ws
+    and refresh dynamically as spot crosses strikes. `_live_contract_cached`
+    then has a synchronous REST quote fallback before `no_real_option_premium`.
+    Best-effort, non-blocking, never raises."""
+    try:
+        import core.services.fast_exit as _fe
+        sock = getattr(_fe, "_WS_SOCKET", None)
+        ws = getattr(_fe, "_WS", {})
+        if not sock or not ws.get("connected"):
+            return
+        from core.services.live_market_data import LiveMarketData
+        from core.services.symbol_resolver import order_expiry, _fyers_symbol
+        from utils.helpers import get_strike_step
+        sym = str(sym or "").upper()
+        spot = LiveMarketData().get_spot_price(sym) or 0
+        if spot <= 0:
+            return
+        step = float(get_strike_step(sym) or 50)
+        atm = round(float(spot) / step) * step
+        try:
+            exp = order_expiry(sym, "weekly")
+        except Exception:
+            exp = ""
+        if not exp:
+            return
+        subs = list(ws.get("subscribed") or [])
+        have = set(subs)
+        want = []
+        n = max(1, int(nearby or 2))
+        for off in range(-n, n + 1):
+            strike = atm + off * step
+            for opt in ("CE", "PE"):
+                try:
+                    fsym = _fyers_symbol(sym, exp, strike, opt)
+                    if fsym and fsym not in have:
+                        want.append(fsym)
+                except Exception:
+                    continue
+        if want:
+            sock.subscribe(symbols=want, data_type="SymbolUpdate")
+            try:
+                ws["subscribed"] = sorted(set(subs) | set(want))
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=None):
     """Live bar signal check on the strategy's OWN timeframe (5m/15m/1h):
     runs the strategy's own indicators on fresh intraday bars and returns the
     legs that fired TODAY. NEVER falls back to a hardcoded 15m.
@@ -671,6 +735,8 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
         sym = str(s.get("symbol") or "").upper()
         if not sym:
             return None, "no symbol", None, 0.0
+        # Pre-subscribe ATM + nearby OTM on fyers_ws + REST fallback later.
+        _ensure_option_subscriptions(sym, nearby=2)
         # Config PEHLE parse karo (neeche cache-timeframe ko chahiye) - pehle
         # `adv` neeche define tha par upar use ho raha tha = NameError, har
         # cold call par live worker dead ("no fresh bars" milta tha).
@@ -793,6 +859,7 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
         ext_c = _load_conds(s, "exit_conditions")
 
         _engine_holder = {}
+        _ts = float(timeout_s or _LIVE_TIMEOUT_S)
 
         def _run():
             from core.services.backtest_engine import BacktestEngine
@@ -808,11 +875,10 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
             # `entry_time_window` — that produced eval + no `_today_tl`.
             eng._ignore_entry_time_window = True
             # NEXT-CANDLE execution + real deadline (spec): signal on closed
-            # bar T, fill on T+1 open; engine must stop within worker budget.
-            # Live 120s outer timeout: leave ~35s margin for trade_list
-            # assembly + leg matching. Prevents finnifty ce buy 120s
-            # TimeoutError when a cold DB / provider is slow.
-            eng._deadline = time.time() + 80
+            # bar T, fill on T+1 open. STRICT per-strategy timeout: 5s for
+            # live intraday. One slow strategy cannot stall the worker loop
+            # or saturate API/DB. No 121s engine-run hangs.
+            eng._deadline = time.time() + max(0.5, _ts - 0.5)
             try:
                 eng.bt_expiry = str((adv or {}).get("expiry_date") or "")
             except Exception:
@@ -823,7 +889,14 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
             # today bar was evaluated (warmup/prev-day bars dominated). Use
             # first bar date for EVALUATION counting; `_today_tl` still
             # filters actual entry_date == today. end_date stays today.
-            _eb = bars[-120:] if len(bars) > 120 else list(bars)
+            # SPEC: cap default 5m history to 100 bars (80-100) unless a
+            # strategy explicitly requires longer indicator period. Prevents
+            # `engine deadline reached` truncation + 150-375 bar hangs.
+            _cap = int((risk or {}).get("max_lookback_bars")
+                       or (adv or {}).get("max_lookback_bars")
+                       or _LIVE_MAX_BARS)
+            _cap = max(5, min(_cap, 500))
+            _eb = bars[-_cap:] if len(bars) > _cap else list(bars)
             _eval_start = (str((_eb[0] or {}).get("trade_date") or today)[:10]
                            if _eb else today)
             return eng.run(_eb, sym, _eval_start, today,
@@ -836,12 +909,12 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None):
         _ex = _cf.ThreadPoolExecutor(max_workers=1)
         _t0 = time.time()
         try:
-            res = _ex.submit(_run).result(timeout=120)
+            res = _ex.submit(_run).result(timeout=_ts)
         except Exception as e:
             _eng = _engine_holder.get("eng")
             _ph = str(getattr(_eng, "_phase", "") or "")
             _dl = bool(getattr(_eng, "_deadline_hit", False))
-            return None, (f"engine timeout/fail after {time.time()-_t0:.0f}s "
+            return None, (f"engine timeout/fail after {time.time()-_t0:.1f}s "
                           f"({_ph}{' deadline' if _dl else ''}, "
                           f"{type(e).__name__} {str(e)[:35]})"[:100]), None, 0.0
         finally:
@@ -1409,18 +1482,25 @@ def live_signal_pass(min_interval=240):
         def _one_live(_s):
             try:
                 _tf = _rt_lv(_s.get("advanced_options"), _s.get("timeframe"))
-                # Closed-candle-only boundary: evaluate only in the first
-                # minute AFTER the TF bar closes (09:20:01, 09:25:01, ...),
-                # never mid-bar where indicators would repaint.
+                # Closed-candle-only boundary + 0-45s grace. Separate
+                # routine intra-bar wait from completed bar-close eval.
                 try:
                     from core.services.live_candle_builder import bar_close_ready as _bcr
-                    if not _bcr(_tf):
-                        return {"placed": [], "notes": [f"{_tf} bar-close boundary wait - skipped"]}
+                    if not _bcr(_tf, grace_s=45):
+                        return {"placed": [], "notes": [f"{_tf} bar-close boundary wait - skipped"],
+                                "_waiting": True, "_eval_ms": 0}
                 except Exception:
                     pass
-                return place_for_strategy(_s.get("id"), signal_check="intraday", timeframe=_tf)
+                _t0 = time.time()
+                _res = place_for_strategy(_s.get("id"), signal_check="intraday", timeframe=_tf)
+                try:
+                    _res["_eval_ms"] = int((time.time() - _t0) * 1000)
+                except Exception:
+                    pass
+                return _res
             except Exception as _e:
-                return {"placed": [], "notes": [f"live signal-check crash: {str(_e)[:100]}"]}
+                return {"placed": [], "notes": [f"live signal-check crash: {str(_e)[:100]}"],
+                        "_eval_ms": 0}
         try:
             import concurrent.futures as _cf_lv
             with _cf_lv.ThreadPoolExecutor(max_workers=4) as _ex_lv:
@@ -1431,14 +1511,20 @@ def live_signal_pass(min_interval=240):
                     _nt = r.get("notes", []) or []
                     notes.extend(_nt[:2])
                     _tf_s = _rt_lv(_s.get("advanced_options"), _s.get("timeframe"))
-                    if _pl:
+                    _eval_ms = int(r.get("_eval_ms") or 0)
+                    if r.get("_waiting"):
+                        # routine intra-bar boundary wait, NOT a failed eval
+                        _ap_log(_s.get("id"), _s.get("name"), "live", "waiting",
+                                ("routine boundary wait; no completed bar-close evaluation"
+                                 + f" (eval={_eval_ms}ms)"), timeframe=_tf_s)
+                    elif _pl:
                         _ord = [{"order_id": str(p.get("trade_id", "")), "symbol": str(_s.get("symbol") or ""),
                                  "qty": p.get("qty", 1), "price": p.get("entry", 0)} for p in _pl[:4]]
                         _ap_log(_s.get("id"), _s.get("name"), "live", "order placed",
-                                f"{len(_pl)} trade(s)", timeframe=_tf_s, order=_ord)
+                                f"{len(_pl)} trade(s) (eval={_eval_ms}ms)", timeframe=_tf_s, order=_ord)
                     else:
                         _ap_log(_s.get("id"), _s.get("name"), "live", "skipped",
-                                " | ".join(_nt[:3]) or "no signal", timeframe=_tf_s)
+                                (" | ".join(_nt[:3]) or "no signal") + f" (eval={_eval_ms}ms)", timeframe=_tf_s)
         except Exception:
             for s in rows or []:
                 try:
@@ -1548,6 +1634,8 @@ def start_background(interval_s=600):
                     print(f"[auto-paper] placed: {r['placed']}", flush=True)
                 except Exception:
                     pass
+            _beat("daily-worker")
+            _persist_worker_state()
         except Exception:
             pass
 
@@ -1601,6 +1689,12 @@ def start_live_background(interval_s=300):
         while True:
             try:
                 _onescan()
+            except Exception:
+                pass
+            try:
+                # heartbeat reliable every loop, independent of engine-run
+                _beat("live-worker")
+                _persist_worker_state()
             except Exception:
                 pass
             try:

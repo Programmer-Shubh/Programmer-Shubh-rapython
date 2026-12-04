@@ -38,15 +38,16 @@ def test_unpriceable_exit_never_leaves_dangling_entry():
 
 
 def test_live_candle_builder_hides_forming_bar(monkeypatch):
+    _today = lcb._ist_now().strftime("%Y-%m-%d")
     bars = [
-        {"trade_date": "2026-12-03", "bar_time": "10:00", "open_price": 1,
+        {"trade_date": _today, "bar_time": "00:00", "open_price": 1,
          "high_price": 2, "low_price": 1, "close_price": 2, "volume": 1},
-        {"trade_date": "2026-12-03", "bar_time": "23:55", "open_price": 9,
+        {"trade_date": _today, "bar_time": "23:55", "open_price": 9,
          "high_price": 9, "low_price": 9, "close_price": 9, "volume": 1},
     ]
     monkeypatch.setattr(lcb, "_BARS", {("NIFTY", "5m"): bars})
     got = lcb.get_bars("NIFTY", "5m")
-    assert len(got) == 1 and got[0]["bar_time"] == "10:00"
+    assert len(got) == 1 and got[0]["bar_time"] == "00:00"
     assert lcb.bar_close_ready("5m") in (True, False)  # pure helper, no crash
 
 

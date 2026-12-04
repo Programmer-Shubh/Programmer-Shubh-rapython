@@ -1,3 +1,4 @@
+import json
 import math
 import time
 import datetime
@@ -6,6 +7,10 @@ from core.services.indicator_engine import IndicatorEngine
 from core.services.transaction_costs import TransactionCosts
 from core.models.database import Database
 from utils.helpers import get_strike_step, get_lot_size, align_strike_price
+
+# Shared indicator cache: (symbol, tf, bar_close, ind_cfg, bar_fp) -> (ts, pre_calc)
+_PRE_CALC_CACHE = {}
+_PRE_CALC_TTL = 60
 
 
 # Engine version: backtest LOGIC badalne par bump karo (gates/pricer/warmup).
@@ -1162,6 +1167,33 @@ class BacktestEngine:
         return self._build_result(symbol, start_date, end_date, entries, exits, historical=historical)
 
     def _pre_calc(self, historical, closes, highs, lows, ind_list):
+        """SPEC cache: shared indicator series per (symbol,tf,bar_close,bars,
+        indicator config). Computed once per bar close across active
+        strategies on the same symbol, not re-sequentially per strategy."""
+        try:
+            _last = historical[-1] if historical else {}
+            _tf = str((getattr(self, "_advanced", {}) or {}).get("timeframe") or "5m").lower()
+            _bc = str(_last.get("trade_date", ""))[:10] + " " + str(_last.get("bar_time", ""))[:5]
+            _cfg = json.dumps(ind_list or [], sort_keys=True, default=str)
+            _fp = json.dumps([closes[-8:], highs[-8:], lows[-8:], len(closes)],
+                             default=str, sort_keys=True)
+            _k = (str(getattr(self, "bt_symbol", "") or "").upper(), _tf, _bc, _cfg, _fp)
+            _hit = _PRE_CALC_CACHE.get(_k)
+            if _hit and time.time() - _hit[0] < _PRE_CALC_TTL:
+                return _hit[1]
+        except Exception:
+            _k = None
+        _result = self._pre_calc_uncached(historical, closes, highs, lows, ind_list)
+        try:
+            if _k is not None:
+                _PRE_CALC_CACHE[_k] = (time.time(), _result)
+                if len(_PRE_CALC_CACHE) > 500:
+                    _PRE_CALC_CACHE.clear()
+        except Exception:
+            pass
+        return _result
+
+    def _pre_calc_uncached(self, historical, closes, highs, lows, ind_list):
         result = {}
         for ind in ind_list:
             iid = ind.get("id", "") if isinstance(ind, dict) else ind

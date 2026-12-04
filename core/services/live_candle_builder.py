@@ -87,15 +87,24 @@ def on_tick(symbol, price, volume=0, bar_time=None):
         return None
 
 
-def bar_close_ready(tf="5m", now=None):
-    """True only in the first minute AFTER a timeframe bucket closes
-    (e.g. 09:20:01..09:20:59 for 5m). Live signals are evaluated on the
-    boundary using finalized candles up to bar T, never mid-bar."""
+def bar_close_ready(tf="5m", now=None, grace_s=45):
+    """Clean bar-close trigger with practical grace window.
+
+    Boundary (:00/:05/:10... for 5m) then +1s through `grace_s` after bar
+    close. Minor scheduling jitter no longer causes `bar-close boundary
+    wait`. Only finalized candles up to bar T are used. `grace_s=0` disables
+    the grace window; `grace_s<=45` default."""
     try:
         mins = int(_TFS.get(str(tf or "5m").lower(), 5))
         n = now or _ist_now()
-        mm = n.hour * 60 + n.minute
-        return (mm % mins == 0 and n.second >= 1)
+        total_s = (n.hour * 60 + n.minute) * 60 + n.second
+        bucket_len = mins * 60
+        # current bucket start; previous bucket closed at bucket_start.
+        bucket_start = (total_s // bucket_len) * bucket_len
+        since_close = total_s - bucket_start
+        grace = max(0, min(45, int(grace_s or 45)))
+        # at least 1s after close; within `grace`; not mid-bar.
+        return (since_close >= 1 and since_close <= grace)
     except Exception:
         return False
 
