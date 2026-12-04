@@ -1874,6 +1874,10 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
                 pass
             engine = BacktestEngine(is_live=False)
             engine._skip_db = not _use_db  # real DB data => premiums from DB; else fast path
+            # Hard 60s UX budget: engine cooperatively stops before wall-clock
+            # timeout; async wrapper still returns partial result at 55s.
+            if _worker_dl > 0:
+                engine._deadline = max(time.time() + 1, _worker_dl - 5.0)
             # Intraday bars: option premium PER-BAR model se aata hai (daily
             # DB option rows = din ke open/high/low/close => look-ahead +
             # frozen premium; isi wajah se har trade 5 min me target par
@@ -1899,6 +1903,10 @@ def _run_backtest_core(req: BacktestRequest, progress_cb=None):
                 _t_eng = _bt_t.time()
             except Exception:
                 _t_eng = 0
+            if _worker_dl > 0:
+                # Engine itself must finish inside async 55s; `run()` would
+                # otherwise reset _deadline to `_worker_dl`, not _worker_dl-5.
+                advanced_in["_worker_deadline"] = max(_t_eng + 1, _worker_dl - 5.0)
             result = engine.run(
                 historical, _sym, start_date, end_date,
                 indicators, entry_conditions, exit_conditions,
@@ -2758,7 +2766,43 @@ def _bt_worker(job_id: str, req_dict: dict):
             except Exception:
                 pass
 
-        result = _run_backtest_core(req, progress_cb=_prog)
+        # HARD 60s RESULT WINDOW. `_worker_deadline` makes `_run_backtest_core`
+        # + BacktestEngine stop optional work; inner future returns at 55s.
+        # `shutdown(wait=False)` prevents the old 95% hang where UI waited
+        # for a slow worker thread to finish after timeout.
+        import concurrent.futures as _cf_bt
+        _BT_HARD_TIMEOUT = 55
+        try:
+            _adv = dict(req.advanced or {})
+        except Exception:
+            _adv = {}
+        _adv["_worker_deadline"] = _bt_time.time() + _BT_HARD_TIMEOUT
+        _adv["_worker_budget_s"] = _BT_HARD_TIMEOUT
+        try:
+            req.advanced = _adv
+        except Exception:
+            pass
+        _ex_bt = _cf_bt.ThreadPoolExecutor(max_workers=1)
+        _fut_bt = _ex_bt.submit(_run_backtest_core, req, _prog)
+        try:
+            result = _fut_bt.result(timeout=_BT_HARD_TIMEOUT)
+        except _cf_bt.TimeoutError:
+            result = {
+                "success": True, "_partial": True, "timed_out": True,
+                "timeout_s": _BT_HARD_TIMEOUT,
+                "message": "60-second window: partial result (data not ready in time); saved data/partial coverage shown honestly.",
+                "metrics": {"total_trades": 0, "winning_trades": 0, "losing_trades": 0,
+                             "win_rate": 0.0, "net_pnl": 0.0, "profit_factor": 0.0,
+                             "signals_evaluated": 0, "signals_generated": 0,
+                             "rejected": {"timeout": 1}},
+                "trade_list": [],
+                "rejected": {"timeout": 1},
+                "validation_status": "TIMEOUT_PARTIAL",
+                "partial_coverage": [f"{_BT_HARD_TIMEOUT}s hard timeout; no full data scan in window"],
+                "symbol": req.symbol, "symbols": req.symbols or ([req.symbol] if req.symbol else []),
+            }
+        finally:
+            _ex_bt.shutdown(wait=False, cancel_futures=True)
         with _BT_JOBS_LOCK:
             _BT_JOBS[job_id]["status"] = "done"
             _BT_JOBS[job_id]["result"] = result

@@ -646,9 +646,15 @@ def _roll_legs_for_engine(legs, sym, today):
             if not isinstance(leg, dict):
                 continue
             _exp = str(leg.get("expiry_date") or "").strip()[:10]
-            if _exp and _exp <= _t:
-                leg["expiry_date"] = _oexp(_s, _exp) or ""
-            elif not _exp:
+            if _exp:
+                # SPEC: expiry ke 2 din pahle automatically NEXT expiry
+                # select karo (not just after expiry). `order_expiry` applies
+                # days <= 2 roll; explicit future >2d untouched. Not a manual
+                # "rollover" - saved leg itself stays tradeable next contract.
+                _rolled = _oexp(_s, _exp) or _exp
+                if _rolled != _exp:
+                    leg["expiry_date"] = _rolled
+            else:
                 leg["expiry_date"] = _oexp(_s, "weekly") or ""
     except Exception:
         pass

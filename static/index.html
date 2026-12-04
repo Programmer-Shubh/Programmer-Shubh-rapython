@@ -2044,6 +2044,12 @@ let _lastOpenTrdHTML = null;
         const _pollJob=async(sub)=>{
             let _netFails=0;
             for(let p=0;p<120;p++){
+                // HARD 60-SECOND RESULT WINDOW (backend returns at 55s).
+                // No `95%...166s` hang; if server can't finish, show partial.
+                if((Date.now()-_btStart)>60000){
+                    lastErr='60s timeout - partial data result not ready; chhota period / symbol try karo';
+                    break;
+                }
                 await new Promise(res=>setTimeout(res,400+Math.min(p*40,1500)));
                 try{_btSpin();}catch(e){}
                 let st=null;
@@ -2055,7 +2061,7 @@ let _lastOpenTrdHTML = null;
                     if(_pr&&_pr.total){
                         // Real per-symbol progress (not fake time-based cap) - server
                         // reports done/total symbols, so 95% hang nahi hota.
-                        const _realPct=Math.min(97, Math.round(((+_pr.done||0)/Math.max(1,+_pr.total))*100));
+                        const _realPct=Math.min(95, Math.round(((+_pr.done||0)/Math.max(1,+_pr.total))*100));
                         const _bar2=document.getElementById('bt-progress-bar');
                         if(_bar2){ _bar2.style.width=_realPct+'%'; _bar2.textContent=_realPct+'%'; }
                         const _pb2=document.getElementById('bt-progress-text');

@@ -1320,7 +1320,13 @@ def _rolled_legs(legs_raw, new_end):
             _mode = str(leg.get("expiry") or "weekly").lower()
             if _mode not in ("monthly",):
                 leg["expiry"] = _mode or "weekly"
-            if not _exp or _exp <= today:
+            # expiry ke 2 din pahle next expiry auto-select; not only expired
+            try:
+                from datetime import datetime as _dt2, timedelta as _td2
+                _cut = (_dt2.strptime(today, "%Y-%m-%d").date() + _td2(days=2)).strftime("%Y-%m-%d")
+            except Exception:
+                _cut = today
+            if not _exp or _exp <= _cut:
                 leg["expiry_date"] = new_end
         except Exception:
             continue
