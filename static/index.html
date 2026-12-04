@@ -397,7 +397,7 @@
                 <div class="card-body p-0"><div id="open-trd" style="overflow-x:auto; -webkit-overflow-scrolling:touch"></div></div>
             </div>
             <div class="card">
-                <div class="card-header">Trade History <small class="text-muted">(Order-Type Badge: Live/Paper/BT — executed user-config data, not tips)</small></div>
+                <div class="card-header d-flex justify-content-between align-items-center"><span>Trade History <small class="text-muted">(Order-Type Badge: Live/Paper/BT — executed user-config data, not tips)</small></span><button class="btn btn-sm btn-danger" onclick="deleteAllTrades()" title="Poori Trade History + saved-backtest history delete karo; strategies nahi">All Delete</button></div>
                 <div class="card-body p-0"><div id="closed-trd" style="overflow-x:auto; -webkit-overflow-scrolling:touch"></div></div>
             </div>
         </div>
@@ -1444,6 +1444,17 @@
     // cache se wapas aa jata hai ("delete karne ke baad dubara dikha raha").
     function _clearTradeCaches(){try{['dashHistCache','dashPosCache','dashCache','dashHistCacheV2','tradeHistCache','dashSummCache'].forEach(k=>localStorage.removeItem(k));}catch(e){}try{_lastOpenTrdHTML=null;}catch(e){}}
     async function deleteTrade(id){if(!confirm('Delete trade #'+id+'? This cannot be undone.'))return;let r;try{r=await P('/api/trades/'+id,{method:'DELETE'});}catch(e){alert('Delete error: '+e.message);return;}if(!r.error){_clearTradeCaches();loadTrades();try{loadDashPositions();}catch(e){}try{loadDashHistory();}catch(e){}}else alert('Error: '+r.error);}
+    async function deleteAllTrades(){
+        if(!confirm('POORI Trade History delete karein?\n\n- sabhi paper/live trades\n- saved-backtest history rows\n\nSaved strategies NAHI delete hongi.\nThis cannot be undone.'))return;
+        let r;try{r=await P('/api/trades/all',{method:'DELETE'});}catch(e){alert('Delete all error: '+e.message);return;}
+        if(!r.error){
+            _clearTradeCaches();
+            try{document.getElementById('closed-trd').innerHTML='';}catch(e){}
+            try{document.getElementById('dash-hist').innerHTML='';}catch(e){}
+            loadTrades();try{loadDashPositions();}catch(e){}try{loadDashHistory();}catch(e){}try{loadRobotSaved();}catch(e){}
+            alert('Trade History cleared. removed_trades='+(r.removed_trades||0));
+        }else alert('Error: '+r.error);
+    }
     async function deleteBtTrade(id){
         // BT rows are synthetic: id = -(1000000 + strategy_id*10000 + index).
         const n=Math.abs(parseInt(id)||0)-1000000;

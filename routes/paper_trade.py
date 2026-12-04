@@ -627,6 +627,42 @@ def check_sltp_now():
         return {"status": "error", "error": str(e)[:200]}
 
 
+@router.delete("/all")
+def delete_all_trades():
+    """Delete ALL Trade History rows. Clears paper/live trade rows AND
+    saved-backtest history pointers, but NEVER deletes saved strategies.
+    Confirmation is the caller's responsibility (UI asks)."""
+    from core.models.database import Database
+    trade_model = TradeModel()
+    db = Database.get_instance()
+    removed = 0
+    try:
+        rows = db.fetch_all("SELECT id FROM paper_trades") or []
+    except Exception:
+        rows = []
+    for r in rows:
+        try:
+            tid = int(r.get("id") or 0)
+            if tid:
+                trade_model.delete_trade(tid)  # writes delete-audit log
+                removed += 1
+        except Exception:
+            continue
+    # Clear saved-backtest history sources used by /api/trades/history.
+    for _tbl in ("auto_trades", "strategy_results"):
+        try:
+            db.execute(f"DELETE FROM {_tbl}")
+        except Exception:
+            pass
+    try:
+        db.execute("UPDATE strategies SET last_backtest=NULL, "
+                   "last_backtest_hash=NULL, last_backtest_at=NULL")
+    except Exception:
+        pass
+    return {"status": "deleted_all", "removed_trades": removed,
+            "saved_backtests_cleared": True, "strategies_kept": True}
+
+
 @router.delete("/{trade_id}")
 def delete_trade(trade_id: int):
     trade_model = TradeModel()
