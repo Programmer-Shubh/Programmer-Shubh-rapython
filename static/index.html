@@ -2659,9 +2659,22 @@ let _lastOpenTrdHTML = null;
                 const _slVal =_rm.sl_unit==='pt'?_rm.daily_stop_loss:(_rm.daily_stop_loss_pct?_rm.daily_stop_loss_pct:(_rm.daily_stop_loss??''));
                 const _tpVal =_rm.tp_unit==='pt'?_rm.daily_take_profit:(_rm.daily_take_profit_pct?_rm.daily_take_profit_pct:(_rm.daily_take_profit??''));
                 if(_rm.daily_stop_loss_pct)document.getElementById('s-sl').value=_rm.daily_stop_loss_pct+'%';
-                else if(_rm.daily_stop_loss)document.getElementById('s-sl').value=String(_slVal===undefined?'':_slVal)+_slSuffix;
-                // Overall Target element removed from Builder - SL stays user-editable
-                // only. Saved strategies ka TP silently ignore nahi hota (server API par save rahega).
+                else if(_rm.daily_stop_loss!=null&&_rm.daily_stop_loss!==''&&!isNaN(Number(_rm.daily_stop_loss)))document.getElementById('s-sl').value=String(_slVal===undefined?'':_slVal)+_slSuffix;
+                // TARGET hydration: previously s-tp stayed at default `1000`
+                // while robotSave read s-tp + saved `tp_unit`, so Edit->Save
+                // silently overwrote target. Load saved TP + unit; allow
+                // `20rs`, `20`, `20%`, bare; type=text on s-tp.
+                try{
+                    const _tpEl=document.getElementById('s-tp');
+                    if(_tpEl){
+                        if(_rm.daily_take_profit_pct)_tpEl.value=_rm.daily_take_profit_pct+'%';
+                        else if(_rm.daily_take_profit!=null&&_rm.daily_take_profit!==''&&!isNaN(Number(_rm.daily_take_profit)))_tpEl.value=String(_tpVal===undefined?'':_tpVal)+_tpSuffix;
+                    }
+                }catch(e){}
+                // Preserve saved advanced/risk on Edit->Save (robotSave).
+                try{window._savedAdvanced=_ao||{};}catch(e){}
+                try{window._savedRisk=_rm||{};}catch(e){}
+                // Overall Target loaded above; SL/TP saved values not silently lost.
                 try{const _mv=parseInt(_rm.max_trades_per_day);document.getElementById('s-mtd').value=(isNaN(_mv)||_mv<0)?0:_mv;}catch(e){}
                 try{
                     if(_ao.reentry_on_sl)document.getElementById('s-reentry-sl').value=_ao.reentry_on_sl;
@@ -3891,7 +3904,14 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
             robotCollectIndicators().forEach(iv=>{ if(iv&&iv.id) _seen[iv.id]=iv; });
             Object.keys(_seen).forEach(k=>_saveInds.push(_seen[k]));
         }catch(e){ try{ _saveInds.push(...robotCollectIndicators()); }catch(_){} }
-        const body={id: window._editingStratId||0, name:finalName, symbol:sym, description:'robot', start_date:document.getElementById('r-start').value, end_date:document.getElementById('r-end').value, indicators:_saveInds, legs:legs, advanced_options:{trade_mode:rType, entry_time:document.getElementById('r-entry').value, exit_time:document.getElementById('r-exit').value, strike_selection:(_leg0.strike_selection||strikeType).toLowerCase(), otm_distance:(_leg0.otm_distance!=null?_leg0.otm_distance:rOtmDist), auto_signal:false}, risk_management:{daily_stop_loss:['rs','pt'].includes(slUnit)?sl:0, daily_take_profit:['rs','pt'].includes(tpUnit)?tp:0, daily_stop_loss_pct:slUnit==='pct'?sl:0, daily_take_profit_pct:tpUnit==='pct'?tp:0, sl_unit:slUnit, tp_unit:tpUnit, max_trades_per_day:-1, signal_lookback_days:Math.max(0,Math.min(15,parseInt(document.getElementById('r-slb')?.value)||0))},
+        const _prevAdv=(window._savedAdvanced&&typeof window._savedAdvanced==='object')?window._savedAdvanced:{};
+        const _prevRisk=(window._savedRisk&&typeof window._savedRisk==='object')?window._savedRisk:{};
+        const _mtdS=String(document.getElementById('s-mtd')?.value||'').trim();
+        const _mtd=(/unlimited|unbounded/i.test(_mtdS.replace(/^-/,''))||_mtdS==='-1')?-1:((isNaN(parseInt(_mtdS))||parseInt(_mtdS)<0)?-1:parseInt(_mtdS));
+        const _tsl=(typeof _tslRisk==='function')?_tslRisk():{};
+        const _savedAdv={..._prevAdv, trade_mode:rType, entry_time:document.getElementById('r-entry').value, exit_time:document.getElementById('r-exit').value, strike_selection:(_leg0.strike_selection||strikeType).toLowerCase(), otm_distance:(_leg0.otm_distance!=null?_leg0.otm_distance:rOtmDist), auto_signal:false, timeframe:document.getElementById('r-timeframe')?.value||_prevAdv.timeframe, ..._tsl};
+        const _savedRisk={..._prevRisk, daily_stop_loss:['rs','pt'].includes(slUnit)?sl:0, daily_take_profit:['rs','pt'].includes(tpUnit)?tp:0, daily_stop_loss_pct:slUnit==='pct'?sl:0, daily_take_profit_pct:tpUnit==='pct'?tp:0, sl_unit:slUnit, tp_unit:tpUnit, max_trades_per_day:_mtd, signal_lookback_days:Math.max(0,Math.min(15,parseInt(document.getElementById('r-slb')?.value)||0))};
+        const body={id: window._editingStratId||0, name:finalName, symbol:sym, description:'robot', start_date:document.getElementById('r-start').value, end_date:document.getElementById('r-end').value, indicators:_saveInds, legs:legs, advanced_options:_savedAdv, risk_management:_savedRisk,
             // Abhi-chalaya backtest result bhi save ke saath bhejo - warna card
             // par "Saved BT: —" aata tha (Backtest Detail dabane tak). Backend
             // config match hone par hi attach karta hai.
@@ -4025,6 +4045,7 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
             const rm=_parseJsonField(s.risk_management,{});
             const slVal=rm.sl_unit==='pt'?rm.daily_stop_loss:(rm.daily_stop_loss_pct?rm.daily_stop_loss_pct:(rm.daily_stop_loss||''));
             const tpVal=rm.tp_unit==='pt'?rm.daily_take_profit:(rm.daily_take_profit_pct?rm.daily_take_profit_pct:(rm.daily_take_profit||''));
+            const savedSlu=(rm.sl_unit||'pt');const savedTpu=(rm.tp_unit||'pt');
             let m=document.getElementById('sltpModal'); if(m)m.remove();
             m=document.createElement('div'); m.id='sltpModal';
             m.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:10000;display:flex;align-items:center;justify-content:center';
@@ -4032,12 +4053,12 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
               +'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><strong>SL / TP — '+(s.name||('#'+id))+'</strong><button class="btn btn-sm btn-outline-dark" onclick="document.getElementById(\'sltpModal\').remove()">Close</button></div>'
               +'<div class="small text-muted mb-3">Yeh values is strategy ke DB me save hongi. Agla paper/Fyers order inhi values ko use karega (koi hardcoded SL/TP nahi).</div>'
               +'<div class="row g-2">'
-              +'<div class="col-7"><label class="form-label small">Stop Loss (points)</label><input type="number" step="0.01" min="0.01" class="form-control form-control-sm" id="sltp-sl" value="'+slVal+'"></div>'
-              +'<div class="col-5"><label class="form-label small">Unit</label><input type="text" class="form-control form-control-sm" value="points" disabled></div>'
-              +'<div class="col-7"><label class="form-label small">Target (TP) (points)</label><input type="number" step="0.01" min="0.01" class="form-control form-control-sm" id="sltp-tp" value="'+tpVal+'"></div>'
-              +'<div class="col-5"><label class="form-label small">Unit</label><input type="text" class="form-control form-control-sm" value="points" disabled></div>'
+              +'<div class="col-7"><label class="form-label small">Stop Loss</label><input type="number" step="0.01" min="0.01" class="form-control form-control-sm" id="sltp-sl" value="'+slVal+'"></div>'
+              +'<div class="col-5"><label class="form-label small">SL Unit</label><select class="form-select form-select-sm" id="sltp-slu"><option value="pt"'+(savedSlu==='pt'?' selected':'')+'>points</option><option value="rs"'+(savedSlu==='rs'?' selected':'')+'>₹ rs total</option><option value="pct"'+(savedSlu==='pct'?' selected':'')+'>%</option></select></div>'
+              +'<div class="col-7"><label class="form-label small">Target (TP)</label><input type="number" step="0.01" min="0.01" class="form-control form-control-sm" id="sltp-tp" value="'+tpVal+'"></div>'
+              +'<div class="col-5"><label class="form-label small">TP Unit</label><select class="form-select form-select-sm" id="sltp-tpu"><option value="pt"'+(savedTpu==='pt'?' selected':'')+'>points</option><option value="rs"'+(savedTpu==='rs'?' selected':'')+'>₹ rs total</option><option value="pct"'+(savedTpu==='pct'?' selected':'')+'>%</option></select></div>'
               +'</div>'
-              +'<div class="small text-muted mt-2">Points = entry premium se direct move (SL 30 = 30 points girne par exit). Koi % / rs unit nahi - sirf points.</div>'
+              +'<div class="small text-muted mt-2">Target 20rs = ₹20 total rupees; 20 pts = premium move; % = premium percent. Saved + reloaded. Execution uses `sltp_unit` + `sltp_premium_level`.</div>'
               +'<button class="btn btn-primary w-100 mt-3" onclick="saveStratSltp('+id+')">Save SL/TP (DB me)</button>'
               +'</div>';
             m.onclick=e=>{if(e.target===m)m.remove();};
@@ -4048,8 +4069,8 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
         try{
             const sl=parseFloat(document.getElementById('sltp-sl').value);
             const tp=parseFloat(document.getElementById('sltp-tp').value);
-            const slu='pt';
-            const tpu='pt';
+            const slu=(document.getElementById('sltp-slu')?.value||'pt');
+            const tpu=(document.getElementById('sltp-tpu')?.value||'pt');
             if(!(sl>0)||!(tp>0)){alert('SL aur TP dono 0 se bade hone chahiye');return;}
             const r=await P('/api/strategies/'+id+'/sltp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sl:sl,sl_unit:slu,tp:tp,tp_unit:tpu})});
             if(r.error){alert('Error: '+r.error);return;}
