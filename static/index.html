@@ -3333,6 +3333,7 @@ let _lastOpenTrdHTML = null;
         // Legs: multi-leg table se; koi leg na ho to Easy Builder ki single leg.
         const sym=posSymbol(), s=document.getElementById('eb-start')?.value||'', e=document.getElementById('eb-end')?.value||'';
         const sl=Math.max(0,parseFloat(document.getElementById('eb-sl')?.value||'0')||0), tp=Math.max(0,parseFloat(document.getElementById('eb-tp')?.value||'0')||0);
+        const _prevRisk=(window._posSavedRisk&&typeof window._posSavedRisk==='object')?window._posSavedRisk:{};
         try{const els=document.getElementById('eb-sl');if(els&&parseFloat(els.value)<0)els.value=0;}catch(e){}
         const mode=document.getElementById('eb-mode')?.value||'intraday';
         const _ip={'supertrend':{'period':10,'multiplier':3},'adx':{'period':14,'threshold':25},'rsi':{'period':14},'macd':{'fast':12,'slow':26,'signal':9},'ema_cross':{},'bollinger':{'period':20,'std':2},'vwap':{'period':20}};
@@ -3346,7 +3347,7 @@ let _lastOpenTrdHTML = null;
             direction:direction,
             indicators:inds,legs:legs,
             advanced:{data_mode:'tick',trade_mode:mode,timeframe:(document.getElementById('eb-tf')?.value||'5m'),entry_time:'09:35',exit_time:'15:15',entry_window:posEntryWindow(),expiry:(legs[0]&&legs[0].expiry)||'weekly',direction:direction,structure_bias:posStructureBias(),strike_step:_posStep||0,lot_size:_posLot||0},
-            risk:{max_trades_per_day:5,daily_stop_loss:sl,daily_take_profit:tp,sl_unit:'pt',tp_unit:'pt'}};
+            risk:{..._prevRisk, max_trades_per_day:(window._posSavedRisk&&window._posSavedRisk.max_trades_per_day!=null?window._posSavedRisk.max_trades_per_day:5),daily_stop_loss:sl,daily_take_profit:tp,daily_stop_loss_pct:0,daily_take_profit_pct:0,sl_unit:(window._posSlUnit||'pt'),tp_unit:(window._posTpUnit||'pt')}};
     }
     // Exit reasons readable in both the compact builder results and the full
     // results table: SL/Target must never look blank or ambiguous.
@@ -3600,14 +3601,16 @@ let _lastOpenTrdHTML = null;
     async function savePosStrategy(){
         // EDIT mode: saved strategy ka purana backtest result already DB me hai —
         // dobara Run Backtest karne ki zaroorat nahi. Bas config update karo.
+        // ALSO: risk-only edit (e.g. Target 20rs) must NOT require re-running
+        // BT. `_savedBT=null` saves without `last_backtest`.
         let _savedBT=null;
         if(window._editingStratId&&!window._posBT){
             try{const _sv=await A('/api/strategies/'+window._editingStratId+'/saved-result');
                 if(_sv&&!_sv.error&&(_sv.metrics||_sv.trade_list||_sv.result))_savedBT=(_sv.result||_sv);
             }catch(e){}
         }
-        if(!window._posBT&&!_savedBT){alert('Pehle Run Backtest karo, phir Save karo.');return;}
-        const _btToSave=window._posBT||_savedBT;
+        // NO `Pehle Run Backtest karo, phir Save karo` gate.
+        const _btToSave=window._posBT||_savedBT||null;
         try{
             const req=posReq();
             const typed=(document.getElementById('eb-strategy-name')?.value||'').trim();
@@ -3707,9 +3710,14 @@ let _lastOpenTrdHTML = null;
             set('eb-mode',ao.trade_mode||'intraday');
             set('eb-start',(s.start_date||'').slice(0,10));
             set('eb-end',(s.end_date||'').slice(0,10));
-            // SL/TP: pt unit hi easy builder ka default hai
-            const sl=(rm.sl_unit==='pt'||!rm.sl_unit)?rm.daily_stop_loss:rm.daily_stop_loss_pct;
-            const tp=(rm.tp_unit==='pt'||!rm.tp_unit)?rm.daily_take_profit:rm.daily_take_profit_pct;
+            // Preserve saved risk on Edit->Save; don't default back to `pt`.
+            try{window._posSavedAdvanced=ao||{};}catch(e){}
+            try{window._posSavedRisk=rm||{};}catch(e){}
+            try{window._posSlUnit=(rm.sl_unit||'pt');window._posTpUnit=(rm.tp_unit||'pt');}catch(e){}
+            // SL/TP: saved `pt` uses `daily_*`, `pct` uses `daily_*_pct`;
+            // `rs` uses `daily_*` total rupees + `_pos*Unit=rs`. 
+            const sl=(rm.sl_unit==='pct')?rm.daily_stop_loss_pct:(rm.daily_stop_loss);
+            const tp=(rm.tp_unit==='pct')?rm.daily_take_profit_pct:(rm.daily_take_profit);
             if(sl!=null)set('eb-sl',sl);
             if(tp!=null)set('eb-tp',tp);
             set('eb-direction',ao.direction||'both');
