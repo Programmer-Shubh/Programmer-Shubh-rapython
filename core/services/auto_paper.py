@@ -1492,7 +1492,21 @@ def live_signal_pass(min_interval=240):
                 except Exception:
                     pass
                 _t0 = time.time()
-                _res = place_for_strategy(_s.get("id"), signal_check="intraday", timeframe=_tf)
+                # STRICT per-STRATEGY timeout (not just engine-run): `_intraday_signal`
+                # can't stall `_execute_legs`/premium/order path. One slow
+                # strategy cannot block `live_signal_pass`. 5s + nonblocking.
+                import concurrent.futures as _cf_one
+                _ex1 = _cf_one.ThreadPoolExecutor(max_workers=1)
+                _f1 = _ex1.submit(place_for_strategy, _s.get("id"),
+                                  signal_check="intraday", timeframe=_tf)
+                try:
+                    _res = _f1.result(timeout=_LIVE_TIMEOUT_S)
+                except _cf_one.TimeoutError:
+                    _res = {"placed": [],
+                            "notes": [f"strategy timeout {_LIVE_TIMEOUT_S:g}s - skipped"],
+                            "_eval_ms": int((time.time() - _t0) * 1000)}
+                finally:
+                    _ex1.shutdown(wait=False, cancel_futures=True)
                 try:
                     _res["_eval_ms"] = int((time.time() - _t0) * 1000)
                 except Exception:
