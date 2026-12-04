@@ -4076,6 +4076,7 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
             if(r.error){alert('Error: '+r.error);return;}
             document.getElementById('sltpModal')?.remove();
             showToast('Strategy #'+id+' SL/TP save ho gaya - execution ab inhi DB values ko use karega','success');
+            try{localStorage.removeItem('robotSavedCache_v2');localStorage.removeItem('stratCardsCache');}catch(e){}
             try{await loadRobotSaved();}catch(e){}
             try{await loadStrats();}catch(e){}
         }catch(e){alert('Error: '+(e.message||e));}
