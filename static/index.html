@@ -2819,7 +2819,22 @@ let _lastOpenTrdHTML = null;
     // Backend /api/strategies/list -> s.bt (latest saved backtest record).
     function _dsPill(label){return label&&label!=='—'?`<span class="badge bg-info ms-1" title="Backtest data source — asli recorded option data">${label}</span>`:'';}
     function savedBtHtml(s,compact){
-        const bt=s&&s.bt;
+        let bt=s&&s.bt;
+        // Fallback: derive from raw `last_backtest` / `last_backtest_at` if
+        // `s.bt` summary wasn't attached, so saved-result cards never show
+        // `No BT yet` when a saved backtest actually exists.
+        if((!bt||bt.trades==null)&&s){
+            try{
+                let _raw=s.last_backtest;
+                if(typeof _raw==='string')_raw=JSON.parse(_raw||'null');
+                const _m=(_raw&&_raw.metrics)||_raw||null;
+                if(_m&&_m.total_trades!=null){
+                    bt={trades:_m.total_trades,win_rate:_m.win_rate||0,net_pnl:_m.net_pnl||0,
+                        profit_factor:_m.profit_factor,profit_factor_infinite:_m.profit_factor_infinite,
+                        stored_at:s.last_backtest_at||'',data_source_badge:s.data_source_badge||''};
+                }
+            }catch(e){}
+        }
         if(!bt||bt.trades==null)return '<small class="text-muted">No BT yet — click Backtest</small>';
         const pf=bt.profit_factor_infinite?'∞':(bt.profit_factor!=null?Number(bt.profit_factor).toFixed(2):'—');
         const num=`<strong>${bt.trades} trades</strong> • <span class="${(bt.net_pnl||0)>=0?'price-up':'price-down'}">${F(bt.net_pnl||0)}</span> • Win ${bt.win_rate||0}% • PF ${pf}`;
