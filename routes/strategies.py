@@ -1632,7 +1632,37 @@ def strategy_backtest(strat_id: int, refresh: int = 0, sl: float = None, tp: flo
                 return _stored
             except Exception:
                 pass
-        res = _run_backtest_core(req)
+        # BT & Save uses THIS synchronous endpoint, not /api/backtest/run-async.
+        # Apply same hard 55s + engine `_worker_dl` so saved-strategy BT&Save
+        # cannot hang beyond 60s or `server busy`. 
+        import concurrent.futures as _cf_bts
+        import time as _t_bts
+        _BTS_TIMEOUT = 55
+        try:
+            _adv_bts = dict(req.advanced or {})
+        except Exception:
+            _adv_bts = {}
+        _adv_bts["_worker_deadline"] = _t_bts.time() + _BTS_TIMEOUT
+        _adv_bts["_worker_budget_s"] = _BTS_TIMEOUT
+        try:
+            req.advanced = _adv_bts
+        except Exception:
+            pass
+        _ex_bts = _cf_bts.ThreadPoolExecutor(max_workers=1)
+        _fut_bts = _ex_bts.submit(_run_backtest_core, req)
+        try:
+            res = _fut_bts.result(timeout=_BTS_TIMEOUT)
+        except _cf_bts.TimeoutError:
+            res = {"success": True, "_partial": True, "timed_out": True,
+                   "timeout_s": _BTS_TIMEOUT, "validation_status": "TIMEOUT_PARTIAL",
+                   "message": "60s window: partial saved BT result; not full coverage.",
+                   "metrics": {"total_trades": 0, "winning_trades": 0, "losing_trades": 0,
+                               "win_rate": 0.0, "net_pnl": 0.0, "profit_factor": 0.0,
+                               "rejected": {"timeout": 1}},
+                   "trade_list": [], "rejected": {"timeout": 1},
+                   "symbol": req.symbol, "symbols": req.symbols or [req.symbol]}
+        finally:
+            _ex_bts.shutdown(wait=False, cancel_futures=True)
         try:
             res["strategy_id"] = strat_id
             res["strategy_name"] = row.get("name") or ""
