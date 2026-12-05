@@ -541,7 +541,25 @@ def _generate_and_save_backtest(strategy_id) -> bool:
         if req is None:
             return False
         from routes.strategy_builder import _run_backtest_core
-        res = _run_backtest_core(req) or {}
+        # Hard deadline: background worker ne 55s se zyada na khiche, warna
+        # inflight set me atak kar strategy kabhi retry na hoti (id 125 yahi
+        # atak gayi thi). Engine bhi is deadline ko respect karta hai.
+        import time as _t, concurrent.futures as _cf
+        try:
+            _adv = dict(req.advanced or {})
+            _adv["_worker_deadline"] = _t.time() + 55
+            _adv["_worker_budget_s"] = 55
+            req.advanced = _adv
+        except Exception:
+            pass
+        _ex = _cf.ThreadPoolExecutor(max_workers=1)
+        try:
+            try:
+                res = _ex.submit(_run_backtest_core, req).result(timeout=58) or {}
+            except _cf.TimeoutError:
+                return False
+        finally:
+            _ex.shutdown(wait=False, cancel_futures=True)
         if not isinstance(res, dict) or not ((res.get("metrics") or {}).get("total_trades") is not None):
             return False  # data_pending / error -> agle refresh par phir try
         # Race guard: run ke dauran kisi ne result save kar diya ho to na mitao.

@@ -92,6 +92,33 @@ def test_data_pending_is_not_saved(monkeypatch):
         _drop()
 
 
+def test_hung_backtest_times_out_and_can_retry(monkeypatch):
+    """Background worker 55s+ atak gaya to False return kare (inflight
+    release ho); agle list call par dobara try ho sakta hai."""
+    import concurrent.futures as cf
+    import routes.strategies as S
+    from core.models.database import Database
+
+    class _Future:
+        def result(self, timeout=None):
+            raise cf.TimeoutError()
+
+    class _Executor:
+        def __init__(self, *a, **kw): pass
+        def submit(self, *a, **kw): return _Future()
+        def shutdown(self, *a, **kw): pass
+
+    monkeypatch.setattr(cf, "ThreadPoolExecutor", _Executor)
+    sid = _make_strategy()
+    try:
+        assert S._generate_and_save_backtest(sid) is False
+        row = Database.get_instance().fetch_one(
+            "SELECT last_backtest FROM strategies WHERE id=?", [sid])
+        assert not row.get("last_backtest")
+    finally:
+        _drop()
+
+
 def test_frontend_has_single_bt_source():
     root = os.path.join(os.path.dirname(__file__), "..")
     html = open(os.path.join(root, "static", "index.html"), encoding="utf-8").read()
