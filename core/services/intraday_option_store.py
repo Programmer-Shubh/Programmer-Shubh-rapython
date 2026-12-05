@@ -20,6 +20,12 @@ from core.models.database import Database
 TIMEFRAME = "5m"
 RETENTION_DAYS = 30
 SYMBOLS = ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX")
+# Underlying recorded bars the user asked to persist. `intraday_bars`
+# supports 1m/5m/15m; `intraday_option_candles` also stores SPOT rows.
+UNDERLYING_TFS = ("1m", "5m", "15m")
+OPTION_TFS = ("5m",)
+# Fyers `/data/history` resolutions are "1"/"5"/"15", NOT "1m"/"5m".
+_FYERS_RESOLUTION = {"1m": "1", "5m": "5", "15m": "15", "1h": "60"}
 _STRIKE_OFFSETS = (-2, -1, 0, 1, 2)
 _CONTRACT_SLEEP = 0.35  # Fyers rate limit: 5 req/sec, stay under it
 _LAST_SYNC = {}
@@ -59,7 +65,8 @@ def _underlying_symbol(symbol):
     return f"NSE:{sym}-EQ"
 
 
-def _candles_to_rows(symbol, strike, option_type, expiry, candles, source="fyers"):
+def _candles_to_rows(symbol, strike, option_type, expiry, candles, source="fyers",
+                      timeframe=TIMEFRAME):
     rows = []
     for c in candles or []:
         try:
@@ -71,9 +78,29 @@ def _candles_to_rows(symbol, strike, option_type, expiry, candles, source="fyers
             if min(o, h, l, cl) <= 0:
                 continue
             rows.append((str(symbol).upper(), float(strike), str(option_type).upper(),
-                         str(expiry)[:10], TIMEFRAME,
+                         str(expiry)[:10], str(timeframe or TIMEFRAME).lower(),
                          ts.strftime("%Y-%m-%d %H:%M:%S"),
                          o, h, l, cl, vol, source))
+        except Exception:
+            continue
+    return rows
+
+
+def _candles_to_intraday_rows(symbol, candles, timeframe, source="fyers"):
+    """Shape for `intraday_bars` (underlying spot/index), no option fields."""
+    rows = []
+    for c in candles or []:
+        try:
+            ts = _parse_ts(c[0])
+            if ts is None:
+                continue
+            o, h, l, cl, vol = (float(c[1]), float(c[2]), float(c[3]),
+                                float(c[4]), int(float(c[5] or 0)))
+            if min(o, h, l, cl) <= 0:
+                continue
+            rows.append({"symbol": str(symbol).upper(), "trade_date": ts.strftime("%Y-%m-%d"),
+                         "bar_time": ts.strftime("%H:%M"), "open_price": o, "high_price": h,
+                         "low_price": l, "close_price": cl, "volume": vol})
         except Exception:
             continue
     return rows
@@ -99,9 +126,25 @@ def _store(rows):
         return 0
 
 
-def store_bars(symbol, strike, option_type, expiry, candles, source="fyers"):
+def store_bars(symbol, strike, option_type, expiry, candles, source="fyers",
+               timeframe=TIMEFRAME):
     """Public upsert (used by tests and manual sync endpoints)."""
-    return _store(_candles_to_rows(symbol, strike, option_type, expiry, candles, source))
+    return _store(_candles_to_rows(symbol, strike, option_type, expiry, candles,
+                                   source, timeframe=timeframe))
+
+
+def store_underlying_bars(symbol, timeframe, candles, source="fyers"):
+    """Persist real underlying/index recorded bars to `intraday_bars`
+    (1m/5m/15m); also mirror into `intraday_option_candles` SPOT rows."""
+    try:
+        from core.services.intraday_cache import store_bars as _store_intra
+        rows = _candles_to_intraday_rows(symbol, candles, timeframe, source)
+        n = _store_intra(str(symbol).upper(), str(timeframe or "").lower(), rows)
+    except Exception:
+        n = 0
+    m = _store(_candles_to_rows(symbol, 0, "SPOT", "", candles, source,
+                                timeframe=str(timeframe or "").lower()))
+    return n + m
 
 
 def _client():
@@ -130,11 +173,27 @@ def sync_symbol(symbol, days=RETENTION_DAYS, strikes=None, max_contracts=10):
         end = _ist_now().date()
         start = end - _dt.timedelta(days=max(1, min(int(days or 30), 90)))
         fsym = _underlying_symbol(sym)
-        resp = client.history(fsym, str(start), str(end), TIMEFRAME, retries=2)
+        # RECORDED UNDERLYING 1m/5m/15m + recorded 5m option prints.
+        for _tf in UNDERLYING_TFS:
+            try:
+                _res = _FYERS_RESOLUTION.get(_tf, _tf)
+                _ur = client.history(fsym, str(start), str(end), _res, retries=2)
+                if _ur.get("s") == "ok":
+                    out["stored"] += store_underlying_bars(sym, _tf, _ur.get("candles"),
+                                                           f"fyers_{_tf}_spot")
+            except Exception:
+                continue
+        # 5m underlying retained for compatibility/legacy queries.
+        _opt_res = _FYERS_RESOLUTION.get(TIMEFRAME, "5")
+        resp = client.history(fsym, str(start), str(end), _opt_res, retries=2)
         if resp.get("s") != "ok":
             out["error"] = str(resp.get("message") or "history failed")[:120]
-            return out
-        out["stored"] += _store(_candles_to_rows(sym, 0, "SPOT", "", resp.get("candles"), "fyers_5m_spot"))
+            # Continue with whatever underlying TFs were stored; do not
+            # fabricate. Option fetch can still be attempted below if ATM known.
+        else:
+            out["stored"] += _store(_candles_to_rows(sym, 0, "SPOT", "",
+                                                     resp.get("candles"), "fyers_5m_spot",
+                                                     timeframe=TIMEFRAME))
         from core.services.fyers_history_sync import expiry_dates
         from core.services.symbol_resolver import _fyers_symbol
         from core.services.historical_fetcher import _fetch_nsepython_historical
@@ -173,10 +232,11 @@ def sync_symbol(symbol, days=RETENTION_DAYS, strikes=None, max_contracts=10):
                     try:
                         opt_sym = _fyers_symbol(sym, exp, strike, opt)
                         _time.sleep(_CONTRACT_SLEEP)
-                        r2 = client.history(opt_sym, str(start), str(end), TIMEFRAME, retries=1)
+                        r2 = client.history(opt_sym, str(start), str(end), _opt_res, retries=1)
                         if r2.get("s") == "ok":
                             out["stored"] += _store(_candles_to_rows(
-                                sym, strike, opt, exp, r2.get("candles"), "fyers_5m_option"))
+                                sym, strike, opt, exp, r2.get("candles"),
+                                "fyers_5m_option", timeframe=TIMEFRAME))
                             out["contracts"] += 1
                     except Exception:
                         continue
@@ -190,7 +250,12 @@ def prune(days=RETENTION_DAYS):
     try:
         cutoff = (_ist_now().date() - _dt.timedelta(days=max(1, int(days or 30)))).strftime("%Y-%m-%d")
         db = Database.get_instance()
-        return db.execute("DELETE FROM intraday_option_candles WHERE bar_time < ?", [cutoff]) or 0
+        n = db.execute("DELETE FROM intraday_option_candles WHERE bar_time < ?", [cutoff]) or 0
+        try:
+            n += db.execute("DELETE FROM intraday_bars WHERE trade_date < ?", [cutoff]) or 0
+        except Exception:
+            pass
+        return n
     except Exception:
         return 0
 

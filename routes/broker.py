@@ -1121,6 +1121,26 @@ async def sensex_option_sync():
         return {"started": False, "error": str(e)[:200]}
 
 
+@router.post("/sync-recorded-options")
+def sync_recorded_options(symbols: str = "NIFTY,BANKNIFTY,FINNIFTY,MIDCPNIFTY,SENSEX",
+                          days: int = 30, max_contracts: int = 10):
+    """Download REAL recorded underlying 1m/5m/15m + recorded 5m option
+    candles and save locally. No synthetic. Fyers token required for Fyers
+    history; expired historical contracts may require NSE bhavcopy / own
+    recorded `option_ticks`. `engine._skip_db=false` uses saved data offline."""
+    try:
+        from core.services.intraday_option_store import sync_symbol, prune, coverage
+        _syms = [s.strip().upper() for s in (symbols or "").split(",") if s.strip()]
+        results = [sync_symbol(s, days=days, max_contracts=max_contracts) for s in _syms]
+        try:
+            prune(days)
+        except Exception:
+            pass
+        return {"started": True, "results": results, "coverage": coverage(None, days)}
+    except Exception as e:
+        return {"started": False, "error": str(e)[:200]}
+
+
 @router.post("/nse-option-sync")
 async def nse_option_sync():
     """NSE official F&O bhavcopy se REAL index-option premiums bhavcopy_data
