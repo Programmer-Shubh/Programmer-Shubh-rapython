@@ -372,25 +372,19 @@
                 <h4 class="fw-bold">Trading Center</h4>
                 <div><button class="btn btn-sm btn-outline-primary" onclick="runSim()"><i class="bi bi-play-circle"></i> Run Simulation</button> <button class="btn btn-sm btn-outline-danger" onclick="purgeSymbol()" title="Ek symbol ka poora data (strategies + trades + results) hamesha ke liye saaf karo"><i class="bi bi-trash"></i> Purge Symbol</button></div>
             </div>
-            <div class="row" id="trd-stats"></div>
-            <div class="card mb-2">
-                <div class="card-body p-2 d-flex flex-wrap gap-2 align-items-center">
-                    <span class="small fw-bold"><i class="bi bi-layers"></i> Advanced Portfolio</span>
-                    <div class="input-group input-group-sm" style="width:180px"><span class="input-group-text">Slippage %</span><input type="number" class="form-control" id="q-slip" value="0.05" step="0.01" min="0" max="2"><button class="btn btn-outline-primary" onclick="applySlippage()">Apply</button></div>
-                    <button class="btn btn-sm btn-primary" onclick="combineResults()"><i class="bi bi-collection"></i> Combine Results</button>
-                    <button class="btn btn-sm btn-outline-secondary" onclick="loadTrades()">Refresh</button>
-                    <span class="small text-muted">Live <span class="badge bg-danger">LIVE</span> Paper <span class="badge bg-secondary">PAPER</span> Backtest <span class="badge bg-info">BT</span></span>
-                    <span class="small text-muted" id="q-drawdown"></span>
-                </div>
-            </div>
-            <div class="card">
-                <div class="card-header">Saved Strategies <span class="text-muted small" id="strat-count"></span><span class="badge bg-light text-dark ms-1" id="ui-build" title="Is browser par chalta UI build (server /api/version se) - purana dikhe to page hard-refresh (Ctrl+Shift+R) karo" style="font-size:10px;cursor:default"></span></div>
-                <div class="card-body p-0"><div id="strat-cards" class="row" style="padding:12px"></div></div>
-            </div>
+            <!-- Stats / Advanced Portfolio / Live-Paper-BT badges hata diye
+                 gaye (user demand). Saved Strategies cards + Paper ON/OFF table
+                 ab EK hi card me — do alag sections nahi. -->
             <div class="card" id="tc-robot-saved-card">
-                <div class="card-header d-flex justify-content-between align-items-center"><strong class="small"><i class="bi bi-bookmark-check"></i> Saved Strategies — Paper ON/OFF</strong><button class="btn btn-sm btn-outline-primary" onclick="loadRobotSaved()"><i class="bi bi-arrow-clockwise"></i> Refresh</button></div>
+                <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-1">
+                    <strong class="small"><i class="bi bi-bookmark-check"></i> Saved Strategies <span class="text-muted small" id="strat-count"></span><span class="badge bg-light text-dark ms-1" id="ui-build" title="Is browser par chalta UI build (server /api/version se) - purana dikhe to page hard-refresh (Ctrl+Shift+R) karo" style="font-size:10px;cursor:default"></span></strong>
+                    <button class="btn btn-sm btn-outline-primary" onclick="refreshSaved()"><i class="bi bi-arrow-clockwise"></i> Refresh</button>
+                </div>
                 <div class="px-3 small text-muted" id="tc-ap-worker">Auto-paper worker: checking...</div>
-                <div class="card-body p-0" id="tc-robot-saved"><p class="text-muted p-3 small">No saved strategies yet — Save Strategy page se banao.</p></div>
+                <div class="card-body p-0">
+                    <div id="strat-cards" class="row" style="padding:12px"></div>
+                    <div class="px-3 pb-3"><div class="small fw-bold text-primary mb-1"><i class="bi bi-table"></i> Paper ON/OFF</div><div id="tc-robot-saved"><p class="text-muted p-3 small">No saved strategies yet — Save Strategy page se banao.</p></div></div>
+                </div>
             </div>
             <div class="card">
                 <div class="card-header d-flex justify-content-between align-items-center">Open Trades <span><span class="badge bg-danger">LIVE</span> <span class="badge bg-success">PAPER</span></span></div>
@@ -463,12 +457,10 @@
                             <div class="d-flex gap-1 mb-2"><input type="date" id="eb-start" class="form-control form-control-sm" onchange="ebUpdateSummary()"><input type="date" id="eb-end" class="form-control form-control-sm" onchange="ebUpdateSummary()"></div>
                             <label class="form-label small mb-1">SL / TP (premium points)</label>
                             <div class="d-flex gap-1"><input type="number" id="eb-sl" class="form-control form-control-sm" placeholder="SL pts" value="50" onchange="ebUpdateSummary()"><input type="number" id="eb-tp" class="form-control form-control-sm" placeholder="TP pts" value="120" onchange="ebUpdateSummary()"></div>
-                            <label class="form-label small mb-1 mt-2">Trade Direction</label>
-                            <select id="eb-direction" class="form-select form-select-sm" onchange="try{this.dataset.userSet='1';}catch(e){};posRenderLegs()">
-                                <option value="both">Both (bullish + bearish)</option>
-                                <option value="bullish">Bullish Only (BUY signal)</option>
-                                <option value="bearish">Bearish Only (SELL signal)</option>
-                            </select>
+                            <!-- Trade Direction control hata diya gaya (user demand):
+                                 Quick Template + legs hi direction decide karte
+                                 hain. Engine ke liye hidden value rakha hai. -->
+                            <input type="hidden" id="eb-direction" value="both">
                             <label class="form-label small mb-1 mt-2">Entry Time Window (IST)</label>
                             <div class="d-flex flex-wrap gap-1 mb-1">
                                 <button type="button" class="btn btn-sm btn-outline-secondary eb-ew-preset" data-start="09:15" data-end="15:15" data-label="All Session" onclick="posSetEntryWindow(this)" style="font-size:10px;padding:1px 5px">All Session</button>
@@ -1592,7 +1584,8 @@ let _lastOpenTrdHTML = null;
     async function loadTrades(){
         try{const _otc=localStorage.getItem('openTrdCache'); let _cacheHtml=_otc,_cacheTs=0;try{const _pj=JSON.parse(_otc);if(_pj&&typeof _pj==='object'&&_pj.html){_cacheHtml=_pj.html;_cacheTs=_pj.ts||0;}}catch(e){} if(_cacheHtml && String(_cacheHtml).includes('<table>') && (!_cacheTs || Date.now()-_cacheTs<600000)){const _el=document.getElementById('open-trd'); if(_el && !_el.innerHTML.trim()){ _el.innerHTML=_cacheHtml; _lastOpenTrdHTML=_cacheHtml; }}}catch(e){}
         try{const [o,st]=await Promise.all([A('/api/trades/open/fast'), A('/api/dashboard/stats')]);
-            document.getElementById('trd-stats').innerHTML=`<div class="col"><div class="card stat-card"><div class="label">Open Trades</div><div class="value text-primary">${st.open_count}</div></div></div><div class="col"><div class="card stat-card"><div class="label">Closed Trades</div><div class="value">${st.closed_count}</div></div></div><div class="col"><div class="card stat-card"><div class="label">Total P&L</div><div class="value ${C(st.total_pnl)}">${F(st.total_pnl)}</div></div></div><div class="col"><div class="card stat-card"><div class="label">Win Rate</div><div class="value">${st.win_rate}%</div></div></div>`;
+            const _stats=document.getElementById('trd-stats');
+            if(_stats)_stats.innerHTML=`<div class="col"><div class="card stat-card"><div class="label">Open Trades</div><div class="value text-primary">${st.open_count}</div></div></div><div class="col"><div class="card stat-card"><div class="label">Closed Trades</div><div class="value">${st.closed_count}</div></div></div><div class="col"><div class="card stat-card"><div class="label">Total P&L</div><div class="value ${C(st.total_pnl)}">${F(st.total_pnl)}</div></div></div><div class="col"><div class="card stat-card"><div class="label">Win Rate</div><div class="value">${st.win_rate}%</div></div></div>`;
             if(o.positions&&o.positions.length){
                 let h='<table><tr><th>Date</th><th>Time</th><th>Symbol</th><th>Type</th><th>Strike</th><th>Expiry</th><th>Qty</th><th>Entry</th><th>Current</th><th>Target</th><th>SL</th><th>P&L</th><th>Mode</th><th>Hold</th><th>Strategy</th><th>Action</th></tr>';
                 o.positions.forEach(t=>{
@@ -2860,6 +2853,7 @@ let _lastOpenTrdHTML = null;
             setTimeout(tick,15000);
         })();
     }
+    async function refreshSaved(){try{await loadStrats();}catch(e){}try{await loadRobotSaved();}catch(e){}}
     // ---- Stored Option Data Library + async auto-recorder status -------------
     let _lhInited=false;
     function lhInit(){
