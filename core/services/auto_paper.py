@@ -672,6 +672,27 @@ def _roll_legs_for_engine(legs, sym, today):
 
 _LIVE_TIMEOUT_S = 5.0
 _LIVE_MAX_BARS = 100
+# Per-(strategy, timeframe) ka sabse naya EVALUATED closed bar. Live-worker
+# har 60s uthta hai; purana gate sirf bar-close ke 1-45s window me khulta tha,
+# isliye worker ki phase (process start time) 46-59s par pad jaye to 5m bars
+# KABHI evaluate nahi hote the (intraday paper entry miss). Ab rule simple hai:
+# naya closed bar aaya -> ek baar evaluate; wahi bar -> waiting. Phase-free.
+_LIVE_EVAL_BAR = {}
+
+
+def _live_latest_bar(symbol, tf):
+    """Latest CLOSED bar ka stable key (date + bar_time), ya "" jab builder
+    ke paas bars na hon (tab caller purane behavior se evaluate karega)."""
+    try:
+        from core.services.live_candle_builder import get_bars as _gb_lv
+        _bb = _gb_lv(symbol, tf, max_bars=2) or []
+        if _bb:
+            _lb = _bb[-1] or {}
+            return (str(_lb.get("trade_date") or "") + " "
+                    + str(_lb.get("bar_time") or "")).strip()
+    except Exception:
+        pass
+    return ""
 
 
 def _ensure_option_subscriptions(sym, nearby=2):
@@ -1482,16 +1503,23 @@ def live_signal_pass(min_interval=240):
         def _one_live(_s):
             try:
                 _tf = _rt_lv(_s.get("advanced_options"), _s.get("timeframe"))
-                # Closed-candle-only boundary + 0-45s grace. Separate
-                # routine intra-bar wait from completed bar-close eval.
-                try:
-                    from core.services.live_candle_builder import bar_close_ready as _bcr
-                    if not _bcr(_tf, grace_s=45):
-                        return {"placed": [], "notes": [f"{_tf} bar-close boundary wait - skipped"],
+                # PHASE-FREE closed-bar dedupe (purana 1-45s bar_close_ready
+                # window worker phase par depend tha: start-offset 46-59s ho
+                # to 5m strategy kabhi evaluate hi nahi hoti thi). Ab: naya
+                # closed bar -> evaluate ek baar; wahi bar -> waiting.
+                # Builder bars na hon (cold cache) to gate skip karke purane
+                # behavior se evaluate karo (_intraday_signal khud bars
+                # fetch/cache se lata hai).
+                _latest_bar = _live_latest_bar(_s.get("symbol"), _tf)
+                _bar_key = (_s.get("id"), _tf)
+                if _latest_bar:
+                    with _LOCK:
+                        _seen = _LIVE_EVAL_BAR.get(_bar_key) == _latest_bar
+                    if _seen:
+                        return {"placed": [], "notes": [f"{_tf} latest closed bar already evaluated - waiting for next bar"],
                                 "_waiting": True, "_eval_ms": 0}
-                except Exception:
-                    pass
                 _t0 = time.time()
+                _timed_out = False
                 # STRICT per-STRATEGY timeout (not just engine-run): `_intraday_signal`
                 # can't stall `_execute_legs`/premium/order path. One slow
                 # strategy cannot block `live_signal_pass`. 5s + nonblocking.
@@ -1502,11 +1530,18 @@ def live_signal_pass(min_interval=240):
                 try:
                     _res = _f1.result(timeout=_LIVE_TIMEOUT_S)
                 except _cf_one.TimeoutError:
+                    _timed_out = True
                     _res = {"placed": [],
                             "notes": [f"strategy timeout {_LIVE_TIMEOUT_S:g}s - skipped"],
                             "_eval_ms": int((time.time() - _t0) * 1000)}
                 finally:
                     _ex1.shutdown(wait=False, cancel_futures=True)
+                # Bar tabhi "evaluated" mark karo jab attempt pura hua ho.
+                # Timeout par mark NAHI - agle wake (60s) par wahi bar par
+                # dobara try hoga (cold fetch uss tak warm ho jata hai).
+                if _latest_bar and not _timed_out:
+                    with _LOCK:
+                        _LIVE_EVAL_BAR[_bar_key] = _latest_bar
                 try:
                     _res["_eval_ms"] = int((time.time() - _t0) * 1000)
                 except Exception:
@@ -1527,9 +1562,9 @@ def live_signal_pass(min_interval=240):
                     _tf_s = _rt_lv(_s.get("advanced_options"), _s.get("timeframe"))
                     _eval_ms = int(r.get("_eval_ms") or 0)
                     if r.get("_waiting"):
-                        # routine intra-bar boundary wait, NOT a failed eval
+                        # routine: is closed bar par pehle hi evaluate ho chuka
                         _ap_log(_s.get("id"), _s.get("name"), "live", "waiting",
-                                ("routine boundary wait; no completed bar-close evaluation"
+                                ("latest closed bar already evaluated; next bar ka wait"
                                  + f" (eval={_eval_ms}ms)"), timeframe=_tf_s)
                     elif _pl:
                         _ord = [{"order_id": str(p.get("trade_id", "")), "symbol": str(_s.get("symbol") or ""),
