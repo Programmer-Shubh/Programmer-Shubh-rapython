@@ -1,0 +1,105 @@
+"""Saved BT backfill: jab save-time BT data-pending/error ke kaaran miss ho
+jaye to background worker baad me result run karke save karta hai - card par
+"No BT yet — click Backtest" nahi dikhta."""
+import os
+import sys
+import json
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("DB_PATH", os.path.join("data", "ratrade.db"))
+
+TAG = "t-bt-backfill-probe"
+
+
+def _body(**kw):
+    b = {"name": TAG, "symbol": "NIFTY", "start_date": "2026-09-01",
+         "end_date": "2026-09-20", "timeframe": "5m",
+         "indicators": [{"id": "supertrend", "params": {"period": 10}}],
+         "legs": [{"option_type": "CE", "transaction": "buy", "lots": 1,
+                   "strike_selection": "atm", "otm_distance": 0,
+                   "expiry": "weekly"}],
+         "advanced_options": {"trade_mode": "intraday", "timeframe": "5m"},
+         "risk_management": {"daily_stop_loss": 50, "daily_take_profit": 60,
+                             "sl_unit": "pt", "tp_unit": "pt",
+                             "max_trades_per_day": 5},
+         "status": "paused", "last_backtest": None}
+    b.update(kw)
+    return b
+
+
+def _drop():
+    from core.models.database import Database
+    try:
+        Database.get_instance().execute("DELETE FROM strategies WHERE name=?", [TAG])
+    except Exception:
+        pass
+
+
+def _make_strategy():
+    from routes.strategies import StrategyRequest, save_strategy
+    from core.models.database import Database
+    _drop()
+    r = save_strategy(StrategyRequest(**_body()))
+    sid = int(r["id"])
+    # Simulate the real miss: save-time auto-BT data tha nahi -> kuch save nahi
+    # (archive bhi khali - warna _bt_summary fallback se result mil jayega).
+    Database.get_instance().execute(
+        "UPDATE strategies SET last_backtest=NULL, last_backtest_at=NULL WHERE id=?", [sid])
+    Database.get_instance().execute("DELETE FROM strategy_results WHERE strategy_id=?", [sid])
+    return sid
+
+
+def test_backfill_saves_missing_result(monkeypatch):
+    import routes.strategies as S
+    import routes.strategy_builder as SB
+    from core.models.database import Database
+
+    def _fake(req):
+        return {"run_id": "bt-backfill-test", "symbol": req.symbol,
+                "metrics": {"total_trades": 7, "win_rate": 71.43,
+                            "net_pnl": 999.0, "profit_factor": 2.0}}
+
+    monkeypatch.setattr(SB, "_run_backtest_core", _fake)
+    sid = _make_strategy()
+    try:
+        assert S._generate_and_save_backtest(sid) is True
+        row = Database.get_instance().fetch_one("SELECT * FROM strategies WHERE id=?", [sid])
+        assert S._bt_summary(row)["trades"] == 7, row
+        assert json.loads(row["last_backtest"])["run_id"] == "bt-backfill-test"
+        assert row["last_backtest_at"]
+        # Doosri call duplicate nahi banati
+        assert S._generate_and_save_backtest(sid) is True
+    finally:
+        _drop()
+
+
+def test_data_pending_is_not_saved(monkeypatch):
+    import routes.strategies as S
+    import routes.strategy_builder as SB
+    from core.models.database import Database
+
+    def _pending(req):
+        return {"success": False, "data_pending": True, "error": "fetch chal raha hai"}
+
+    monkeypatch.setattr(SB, "_run_backtest_core", _pending)
+    sid = _make_strategy()
+    try:
+        assert S._generate_and_save_backtest(sid) is False
+        row = Database.get_instance().fetch_one(
+            "SELECT last_backtest FROM strategies WHERE id=?", [sid])
+        assert not row.get("last_backtest")
+    finally:
+        _drop()
+
+
+def test_frontend_has_single_bt_source():
+    root = os.path.join(os.path.dirname(__file__), "..")
+    html = open(os.path.join(root, "static", "index.html"), encoding="utf-8").read()
+    assert "watchBtBackfill()" in html
+    assert "bt_backfill_queued" in html
+    # 429 par purani "No BT yet" paint zinda nahi rehti (TTL cache).
+    assert "_cachedHtml('robotSavedCache_v2')" in html
+    assert "_cachedHtml('stratCardsCache')" in html
+    # Purana dead hardcoded "No BT yet" variable cards me tha - ab nahi hai.
+    assert 'const dis=isExp?' not in html
+    assert html.count("No BT yet — click Backtest") == 1  # sirf savedBtHtml

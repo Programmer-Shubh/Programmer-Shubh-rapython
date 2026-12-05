@@ -6,6 +6,15 @@ from core.models.database import Database
 router = APIRouter()
 _ROLL_LAST = 0.0
 
+# Auto backtest backfill state. Jab save-time auto-BT data-pending/error ke
+# kaaran fail ho jata hai to ye worker baad me (data aa jaane par) chupke se
+# result run karke save karta hai - saved-strategy card kabhi "No BT yet" nahi
+# dikhta. Sirf ek worker at a time; per-id retry cooldown se thrash nahi hota.
+_BT_FILL_LOCK = __import__("threading").Lock()
+_BT_FILL_INFLIGHT = set()
+_BT_FILL_ATTEMPT_AT = {}
+_BT_FILL_RETRY_S = 45.0
+
 
 class StrategyRequest(BaseModel):
     id: Optional[int] = None
@@ -469,6 +478,155 @@ def _bt_summary(row) -> dict:
         return {}
 
 
+# ---------------------------------------------------------------------------
+# Saved BT backfill: save ke waqt option data abhi download ho raha ho
+# (`_run_backtest_core` data_pending) ya engine error de to koi result save
+# nahi hota aur card par "No BT yet — click Backtest" dikhta rehta hai (aaj
+# production me 6/7 strategies yahi dikha rahi thin). Ye worker baad me un
+# strategies ka backtest chala kar result DB me likh deta hai - user ko
+# dobara button dabane ki zarurat nahi.
+# ---------------------------------------------------------------------------
+def _bt_request_from_row(row):
+    """DB row se wahi BacktestRequest banao jo save/backtest endpoint use karte
+    hain (config round-trip me koi field na khoo)."""
+    import json as _js
+    try:
+        from routes.strategy_builder import BacktestRequest
+    except Exception:
+        return None
+
+    def _j(field, default):
+        try:
+            v = _js.loads(row.get(field) or "")
+            return v if isinstance(v, type(default)) else default
+        except Exception:
+            return default
+
+    symbol = row.get("symbol") or "NIFTY"
+    return BacktestRequest(
+        symbol=symbol, symbols=[symbol],
+        start_date=row.get("start_date") or "",
+        end_date=row.get("end_date") or "",
+        timeframe=row.get("timeframe") or "",
+        indicators=_j("indicators", []),
+        entry_conditions=_j("entry_conditions", []),
+        exit_conditions=_j("exit_conditions", []),
+        legs=_j("legs", []),
+        advanced=_j("advanced_options", {}),
+        risk=_j("risk_management", {}),
+    )
+
+
+def _bt_has_saved_result(raw) -> bool:
+    try:
+        import json as _js
+        _x = _js.loads(raw) if isinstance(raw, str) else raw
+        return isinstance(_x, dict) and ((_x.get("metrics") or {}).get("total_trades") is not None)
+    except Exception:
+        return False
+
+
+def _generate_and_save_backtest(strategy_id) -> bool:
+    """Ek strategy ka missing saved backtest run karke DB me likho.
+    True = saved / pehle se tha, False = abhi data nahi ya error (retry karo)."""
+    import json as _js
+    try:
+        db = Database.get_instance()
+        row = db.fetch_one("SELECT * FROM strategies WHERE id=?", [strategy_id])
+        if not row:
+            return False
+        if _bt_summary(row):  # kisi aur path ne abhi save kar diya
+            return True
+        req = _bt_request_from_row(row)
+        if req is None:
+            return False
+        from routes.strategy_builder import _run_backtest_core
+        res = _run_backtest_core(req) or {}
+        if not isinstance(res, dict) or not ((res.get("metrics") or {}).get("total_trades") is not None):
+            return False  # data_pending / error -> agle refresh par phir try
+        # Race guard: run ke dauran kisi ne result save kar diya ho to na mitao.
+        row2 = db.fetch_one("SELECT last_backtest FROM strategies WHERE id=?", [strategy_id])
+        if row2 and _bt_has_saved_result(row2.get("last_backtest")):
+            return True
+        from datetime import datetime, timedelta, timezone
+        _now = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M")
+        try:
+            _hash = _canonical_config_hash(
+                row.get("symbol"), row.get("start_date"), row.get("end_date"),
+                row.get("timeframe"), row.get("indicators"), row.get("entry_conditions"),
+                row.get("exit_conditions"), row.get("legs"), row.get("advanced_options"),
+                row.get("risk_management"))
+        except Exception:
+            _hash = "auto"
+        db.execute(
+            "UPDATE strategies SET last_backtest=?, last_backtest_hash=?,"
+            " last_backtest_at=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            [_js.dumps(res, default=str), _hash, _now, strategy_id])
+        try:
+            _archive_result(strategy_id, res, _hash, _now)
+        except Exception:
+            pass
+        try:
+            import sys as _dbg
+            print(f"[bt-backfill] saved id={strategy_id} trades="
+                  f"{((res.get('metrics') or {}).get('total_trades'))}", file=_dbg.stderr, flush=True)
+        except Exception:
+            pass
+        return True
+    except Exception as _e:
+        try:
+            import sys as _dbg
+            print(f"[bt-backfill] id={strategy_id} failed: {_e}", file=_dbg.stderr, flush=True)
+        except Exception:
+            pass
+        return False
+
+
+def _bt_fill_worker(ids):
+    import time as _t
+    try:
+        for _sid in ids:
+            try:
+                _generate_and_save_backtest(_sid)
+            except Exception:
+                pass
+    finally:
+        with _BT_FILL_LOCK:
+            for _sid in ids:
+                _BT_FILL_INFLIGHT.discard(_sid)
+                _BT_FILL_ATTEMPT_AT[_sid] = _t.time()
+
+
+def ensure_saved_backtests(strategy_ids=None) -> bool:
+    """Non-blocking: jin saved strategies ka BT nahi hai unhe background me
+    run karke save karo. Deduped + per-id retry cooldown. List/save dono se
+    call hota hai; return = koi naya worker chala ya nahi (UI refresh hint)."""
+    import time as _t
+    import threading as _th
+    now = _t.time()
+    try:
+        db = Database.get_instance()
+        if strategy_ids is None:
+            rows = db.fetch_all("SELECT id, last_backtest FROM strategies WHERE user_id=1") or []
+            ids = [int(r["id"]) for r in rows if not _bt_has_saved_result(r.get("last_backtest"))]
+        else:
+            ids = [int(x) for x in (strategy_ids or []) if x]
+    except Exception:
+        return False
+    if not ids:
+        return False
+    with _BT_FILL_LOCK:
+        pending = [i for i in ids
+                   if i not in _BT_FILL_INFLIGHT
+                   and now - float(_BT_FILL_ATTEMPT_AT.get(i, 0) or 0) >= _BT_FILL_RETRY_S]
+        if not pending:
+            return False
+        _BT_FILL_INFLIGHT.update(pending)
+    _th.Thread(target=_bt_fill_worker, args=(pending,),
+               name="bt-backfill", daemon=True).start()
+    return True
+
+
 def bt_pill_text(bt) -> str:
     """Exact same numbers as the Saved BT pill / strategy card, as plain text.
     Used by Trade History rows so no surface can drift from the saved record."""
@@ -645,7 +803,17 @@ def list_strategies():
             r["live_halt_reason"] = _hlr(int(r.get("id") or 0))
         except Exception:
             r["live_halt_reason"] = ""
-    return {"strategies": rows, "count": len(rows)}
+    # Saved BT missing? Background worker abhi isi list ke liye chalao (data
+    # ab fetch ho chuka ho to result save ho jayega). List response block nahi
+    # hota - flag frontend ko batata hai ke thodi der baad refresh karna hai.
+    _missing_bt = [int(r["id"]) for r in rows
+                   if ((r.get("bt") or {}).get("trades") is None)]
+    try:
+        _bt_fill_queued = ensure_saved_backtests(_missing_bt)
+    except Exception:
+        _bt_fill_queued = False
+    return {"strategies": rows, "count": len(rows),
+            "bt_backfill_queued": _bt_fill_queued}
 
 
 @router.get("/{strat_id}")
@@ -834,6 +1002,13 @@ def save_strategy(req: StrategyRequest):
         )
         saved_id = row_id
         saved_status = "created"
+    # Save-time auto-BT fail ho gaya tha (data_pending / engine error)? ab
+    # background worker baad me try karega taaki card "No BT yet" na dikhe.
+    if _attach_res is None:
+        try:
+            ensure_saved_backtests([saved_id])
+        except Exception:
+            pass
     # Save => paper trade lagao (active status par hi; paused rukega).
     # Open/max-day/signal guards keep it idempotent; market-closed saves
     # wait for the worker.
