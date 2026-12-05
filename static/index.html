@@ -2822,7 +2822,7 @@ let _lastOpenTrdHTML = null;
     function _dsPill(label){return label&&label!=='—'?`<span class="badge bg-info ms-1" title="Backtest data source — asli recorded option data">${label}</span>`:'';}
     function savedBtHtml(s,compact){
         const bt=s&&s.bt;
-        if(!bt||bt.trades==null)return '<small class="text-muted">No BT yet — click Backtest</small>';
+        if(!bt||bt.trades==null)return '<small class="text-muted">BT abhi save nahi hua — <span class="fw-bold">BT &amp; Save</span> dabao (ya auto-backtest chal raha hai)</small>';
         const pf=bt.profit_factor_infinite?'∞':(bt.profit_factor!=null?Number(bt.profit_factor).toFixed(2):'—');
         const num=`<strong>${bt.trades} trades</strong> • <span class="${(bt.net_pnl||0)>=0?'price-up':'price-down'}">${F(bt.net_pnl||0)}</span> • Win ${bt.win_rate||0}% • PF ${pf}`;
         const meta=`<br><small class="text-muted">${bt.stored_at||'saved'}${bt.run_id?(' • '+bt.run_id):''}</small>`;
@@ -2835,15 +2835,23 @@ let _lastOpenTrdHTML = null;
     // refresh dabane ki zarurat nahi. Page load par max 20 ticks (~5 min).
     let _btFillWatching=false,_btFillTicks=0;
     function watchBtBackfill(){
-        if(_btFillWatching||_btFillTicks>=20)return;
+        if(_btFillWatching||_btFillTicks>=40)return;
         _btFillWatching=true;
+        let lastPending=-1;
         (async function tick(){
-            let pending=0;
+            let pending=-1;
             try{
                 const d=await A('/api/strategies/list');
                 pending=(d.strategies||[]).filter(s=>!s.bt||s.bt.trades==null).length;
             }catch(e){}
-            if(!pending||_btFillTicks>=20){
+            // Kisi bhi strategy ka BT aa jaye to turant cards/table refresh —
+            // user ko progress dikhta rahe (ek-ek karke 55s lagte hain).
+            if(pending>=0&&lastPending>=0&&pending<lastPending){
+                try{await loadStrats();}catch(e){}
+                try{await loadRobotSaved();}catch(e){}
+            }
+            if(pending>=0)lastPending=pending;
+            if(pending===0||_btFillTicks>=40){
                 _btFillWatching=false;
                 try{await loadStrats();}catch(e){}
                 try{await loadRobotSaved();}catch(e){}

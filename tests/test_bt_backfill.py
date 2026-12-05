@@ -100,6 +100,7 @@ def test_frontend_has_single_bt_source():
     # 429 par purani "No BT yet" paint zinda nahi rehti (TTL cache).
     assert "_cachedHtml('robotSavedCache_v2')" in html
     assert "_cachedHtml('stratCardsCache')" in html
-    # Purana dead hardcoded "No BT yet" variable cards me tha - ab nahi hai.
+    # Purana misleading "No BT yet — click Backtest" text hataya gaya.
     assert 'const dis=isExp?' not in html
-    assert html.count("No BT yet — click Backtest") == 1  # sirf savedBtHtml
+    assert "No BT yet — click Backtest" not in html
+    assert "BT abhi save nahi hua" in html
