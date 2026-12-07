@@ -34,7 +34,10 @@ class FyersHistoryData:
 
     RESOLUTIONS = ("1", "2", "3", "5", "10", "15", "20", "30", "60",
                    "120", "240", "D", "1D", "1W", "1M")
-    _MIN_GAP = 0.25  # Fyers Standard plan: 5 req/sec + 50 req/min — stay under
+    # Fyers Standard plan: 5 req/sec + 50 req/min. 0.25s sirf per-sec limit
+    # dekhta tha - minute limit cross hone par 429 (aur repeated 429 par din
+    # bhar block) milta tha. 1.3s gap = ~46 req/min, dono limits ke andar.
+    _MIN_GAP = 1.3
     # v3 data host (the SDK's base URL changed between versions and the old
     # one 404s -> use the documented endpoint directly).
     HISTORY_URL = "https://api-t1.fyers.in/data/history"

@@ -173,6 +173,17 @@ def sync_symbol(symbol, days=RETENTION_DAYS, strikes=None, max_contracts=10):
         end = _ist_now().date()
         start = end - _dt.timedelta(days=max(1, min(int(days or 30), 90)))
         fsym = _underlying_symbol(sym)
+        # 5m UNDERLYING PEHLE (spec §Persistent Store + BT ke liye sabse
+        # zaroori): pehle 1m/15m/options calls rate budget kha jate the aur
+        # 5m underlying hi miss ho jata tha -> backtest 0 trades.
+        _opt_res = _FYERS_RESOLUTION.get(TIMEFRAME, "5")
+        resp = client.history(fsym, str(start), str(end), _opt_res, retries=2)
+        if resp.get("s") != "ok":
+            out["error"] = str(resp.get("message") or "history failed")[:120]
+        else:
+            out["stored"] += _store(_candles_to_rows(sym, 0, "SPOT", "",
+                                                     resp.get("candles"), "fyers_5m_spot",
+                                                     timeframe=TIMEFRAME))
         # RECORDED UNDERLYING 1m/5m/15m + recorded 5m option prints.
         for _tf in UNDERLYING_TFS:
             try:
@@ -183,17 +194,6 @@ def sync_symbol(symbol, days=RETENTION_DAYS, strikes=None, max_contracts=10):
                                                            f"fyers_{_tf}_spot")
             except Exception:
                 continue
-        # 5m underlying retained for compatibility/legacy queries.
-        _opt_res = _FYERS_RESOLUTION.get(TIMEFRAME, "5")
-        resp = client.history(fsym, str(start), str(end), _opt_res, retries=2)
-        if resp.get("s") != "ok":
-            out["error"] = str(resp.get("message") or "history failed")[:120]
-            # Continue with whatever underlying TFs were stored; do not
-            # fabricate. Option fetch can still be attempted below if ATM known.
-        else:
-            out["stored"] += _store(_candles_to_rows(sym, 0, "SPOT", "",
-                                                     resp.get("candles"), "fyers_5m_spot",
-                                                     timeframe=TIMEFRAME))
         from core.services.fyers_history_sync import expiry_dates
         from core.services.symbol_resolver import _fyers_symbol
         from core.services.historical_fetcher import _fetch_nsepython_historical
