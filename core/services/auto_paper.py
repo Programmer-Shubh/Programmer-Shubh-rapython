@@ -998,6 +998,7 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
         ext_c = _load_conds(s, "exit_conditions")
 
         _engine_holder = {}
+        _scan_entries = []
         _ts = float(timeout_s or _LIVE_TIMEOUT_S)
 
         def _run():
@@ -1016,6 +1017,38 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
             eng._live_signal_scan = True
             eng._scan_from_date = today
             eng._live_fetch_budget = 40
+            # OPEN-ENTRY RECORDER: engine trade_list me sirf CLOSED trades
+            # aate hain. Aaj ki entry jo abhi open hai (SL/TP hit nahi) wo
+            # trade_list me nahi dikhti thi -> scan "no signal" bolta tha
+            # aur paper trade kabhi lagta hi nahi tha (user complaint).
+            # Successful _enter_single/_enter_spread calls record karo;
+            # neeche fired-determination me aaj ki recorded entry ko bhi
+            # signal mana jayega (execution pricing exact contract par
+            # _execute_legs me hi hoti hai - rules unchanged).
+            try:
+                _orig_single = eng._enter_single
+
+                def _rec_single(_d, _spot, _sym, _leg, _ss, _dt_, _od, _o=_orig_single):
+                    _r = _o(_d, _spot, _sym, _leg, _ss, _dt_, _od)
+                    if _r:
+                        _scan_entries.append(_r)
+                    return _r
+
+                eng._enter_single = _rec_single
+            except Exception:
+                pass
+            try:
+                _orig_spread = eng._enter_spread
+
+                def _rec_spread(_d, _spot, _sym, _legs_, _ss, _dt_, _od, _o=_orig_spread):
+                    _r = _o(_d, _spot, _sym, _legs_, _ss, _dt_, _od)
+                    if _r:
+                        _scan_entries.append(_r)
+                    return _r
+
+                eng._enter_spread = _rec_spread
+            except Exception:
+                pass
             # Live worker already enforces `_entry_window_ok_for` (outer);
             # don't double-reject today's signals inside the engine on
             # `entry_time_window` — that produced eval + no `_today_tl`.
@@ -1125,6 +1158,39 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
                             fired.append(leg)
         except Exception:
             pass
+        if not fired and _scan_entries:
+            # OPEN-ENTRY fallback: aaj ki entry engine me bani par position
+            # abhi open hai (SL/TP hit nahi) isliye closed trade_list me
+            # nahi aayi - scan usko "no signal" bol raha tha aur paper trade
+            # kabhi lagta hi nahi tha. Recorded entry hi aaj ka confirmed
+            # signal hai; asli order pricing _execute_legs me hoti hai.
+            try:
+                _today_entries = [e for e in _scan_entries
+                                  if str(e.get("date") or e.get("entry_date") or "")[:10] == today]
+                if _today_entries:
+                    _e0 = _today_entries[0]
+                    if _e0.get("is_spread") or _e0.get("type") == "spread":
+                        _matched, _spread = _legs_for_backtest_trade(
+                            {"is_spread": True, "legs_detail": _e0.get("legs") or []}, legs)
+                        if _spread:
+                            fired = _matched
+                    else:
+                        _lg0 = ((_e0.get("legs") or [{}])[0] or {})
+                        _t0 = {"option_type": _lg0.get("option_type"),
+                               "position": str(_lg0.get("type") or _e0.get("type") or "")}
+                        _matched, _spread = _legs_for_backtest_trade(_t0, legs)
+                        if _matched and not _spread:
+                            fired = list(_matched)
+                            try:
+                                _sig_strike = float(_e0.get("strike"))
+                            except Exception:
+                                _sig_strike = None
+                            try:
+                                _sig_price = float(_e0.get("price") or 0)
+                            except Exception:
+                                _sig_price = 0.0
+            except Exception:
+                pass
         if fired:
             # NEXT-CANDLE audit: signal confirmed at close of candle T, paper
             # order placed at the opening tick of candle T+1. Log both clocks.

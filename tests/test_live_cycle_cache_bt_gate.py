@@ -320,6 +320,58 @@ def test_scan_premium_prev_close_proxy_last_resort(monkeypatch):
     assert eng._entry_premium("2026-12-07", 25750, 25750, "CE") == 137.5
 
 
+def test_intraday_signal_detects_still_open_today_entry(monkeypatch):
+    """ROOT BUG: aaj ki entry engine me banti hai par position open rehne
+    par closed trade_list me nahi aati thi -> scan hamesha "no signal"
+    bolta tha aur paper trade kabhi lagta hi nahi tha. Recorded open
+    entry ab signal mani jayegi."""
+    import core.services.auto_paper as ap
+    import core.services.contract_pricer as cp
+    import core.services.free_data as fd
+    from core.services.backtest_engine import BacktestEngine
+
+    def _bars():
+        out = []
+        # Kal (2026-12-04): girta hua trend 25200 -> 25000
+        px = 25200.0
+        for i in range(75):
+            c = px - i * 2.7
+            out.append({'trade_date': '2026-12-04', 'bar_time': f"{9+i//12:02d}:{(15+i*5)%60:02d}",
+                        'open_price': c + 2, 'high_price': c + 3, 'low_price': c - 3,
+                        'close_price': c, 'volume': 0})
+        # Aaj (2026-12-07): uthta hua trend 25000 -> 25350
+        for i in range(60):
+            c = 25000.0 + i * 6.0
+            out.append({'trade_date': '2026-12-07', 'bar_time': f"{9+i//12:02d}:{(15+i*5)%60:02d}",
+                        'open_price': c - 2, 'high_price': c + 3, 'low_price': c - 3,
+                        'close_price': c, 'volume': 0})
+        return out
+
+    bars = _bars()
+    monkeypatch.setattr(ap, "_fetch_live_bars",
+                        lambda sym, tf, today, cache=None: [dict(b) for b in bars])
+    monkeypatch.setattr(ap, "_ensure_option_subscriptions", lambda *a, **k: None)
+    monkeypatch.setattr(BacktestEngine, "_lakehouse_premium", lambda self, *a, **k: None)
+    monkeypatch.setattr(BacktestEngine, "_db_premium", lambda self, *a, **k: None)
+    monkeypatch.setattr(cp, "get_contract_ltps", lambda *a, **k: {})
+    monkeypatch.setattr(fd, "fetch_nse_option_chain", lambda sym: {})
+    s = {"id": 999003, "name": "t-scan-open", "symbol": "NIFTY", "timeframe": "5m",
+         "advanced_options": json.dumps(
+             {"trade_mode": "intraday", "timeframe": "5m", "entry_time": "09:35",
+              "exit_time": "15:15", "expiry_date": "2026-12-08"}),
+         "indicators": json.dumps([{"id": "supertrend", "params": {"period": 10, "multiplier": 3}}]),
+         "legs": json.dumps([{"option_type": "CE", "transaction": "buy", "lots": 1,
+                              "strike_selection": "atm", "otm_distance": 0,
+                              "expiry": "weekly", "expiry_date": "2026-12-08"}]),
+         "entry_conditions": "[]", "exit_conditions": "[]",
+         "risk_management": json.dumps({"daily_stop_loss": 50, "daily_take_profit": 80,
+                                        "sl_unit": "pt", "tp_unit": "pt",
+                                        "max_trades_per_day": 5})}
+    fired, why, strike, price = ap._intraday_signal(999003, s, "2026-12-07", timeframe="5m")
+    assert fired, why
+    assert float(price or 0) > 0, (strike, price, why)
+
+
 def test_nearest_weekly_expiry_two_day_roll():
     """2-day roll: expiry bar-date ke 2 din ke andar ho to next weekly."""
     from core.services.backtest_engine import BacktestEngine
