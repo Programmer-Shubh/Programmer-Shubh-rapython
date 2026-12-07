@@ -142,6 +142,23 @@ def test_heal_saved_metrics_and_validation():
     assert res["metrics"]["total_trades"] == 0
 
 
+def test_heal_from_per_symbol_when_trade_list_lost():
+    """trade_list kho chuki ho par per_symbol me counts hon - metrics wahi
+    se recover (Detail page 0 trades / ₹0 nahi dikhaye)."""
+    import routes.strategies as S
+    res = {"metrics": {"total_trades": 0, "net_pnl": 0.0},
+           "trade_list": [],
+           "per_symbol": {"NIFTY": {"total_trades": 8, "winning_trades": 7,
+                                    "net_pnl": 4410.09}}}
+    out = S._heal_result_metrics(res)
+    m = out["metrics"]
+    assert m["total_trades"] == 8, m
+    assert m["winning_trades"] == 7 and m["losing_trades"] == 1, m
+    assert m["win_rate"] == 87.5 and m["net_pnl"] == 4410.09, m
+    assert S._is_weak_result(res) is True
+    assert S._is_weak_result(out) is False
+
+
 def test_frontend_has_single_bt_source():
     root = os.path.join(os.path.dirname(__file__), "..")
     html = open(os.path.join(root, "static", "index.html"), encoding="utf-8").read()

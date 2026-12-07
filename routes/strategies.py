@@ -339,6 +339,15 @@ def _resolve_saved_result(row):
             except Exception:
                 res = None
         if isinstance(res, dict) and (res.get("metrics") or res.get("trade_list") is not None):
+            # last_backtest "weak" ho (metrics 0 + trade_list gayab, sirf
+            # per_symbol counts bache) to archive ka poora result pehle try
+            # karo - Detail page 0 trades / ₹0 na dikhaye.
+            if _is_weak_result(res):
+                _arc0 = _latest_archived_result(row.get("id"))
+                if _arc0:
+                    ares0, aat0 = _arc0
+                    if isinstance(ares0, dict) and not _is_weak_result(ares0):
+                        return _heal_result_metrics(ares0), (aat0 or stored_at), "history"
             return _heal_result_metrics(res), stored_at, "last_backtest"
         # last_backtest khaali/corrupt - history archive se (jo card par
         # pehle se 'Saved BT' dikha raha hai).
@@ -350,6 +359,21 @@ def _resolve_saved_result(row):
     except Exception:
         pass
     return None, (row.get("last_backtest_at") or ""), ""
+
+
+def _is_weak_result(res):
+    """Saved result bekaar hai? (metrics 0 aur trade_list khaali - chahe
+    per_symbol me counts hon). Aise result par Detail 0 trades dikhata tha."""
+    try:
+        if not isinstance(res, dict):
+            return True
+        m = res.get("metrics") or {}
+        tl = res.get("trade_list") or m.get("trade_list") or []
+        if tl:
+            return False
+        return int(m.get("total_trades") or 0) <= 0
+    except Exception:
+        return True
 
 
 def _heal_result_metrics(res):
@@ -396,6 +420,32 @@ def _heal_result_metrics(res):
                     _eq.append(round(_cum, 2))
                 m["equity_curve"] = _eq
             res["metrics"] = m
+        elif int(m.get("total_trades") or 0) == 0 and not tl:
+            # trade_list hi kho chuki hai (save-time payload trim) par
+            # per_symbol me asli counts hain - wahi se metrics recover karo
+            # taaki Detail 0 trades / ₹0 na dikhaye.
+            _ps = res.get("per_symbol") or {}
+            _tt = _wt = 0
+            _np = 0.0
+            try:
+                for _pv in (_ps.values() if isinstance(_ps, dict) else []):
+                    if isinstance(_pv, dict):
+                        _tt += int(_pv.get("total_trades") or 0)
+                        _wt += int(_pv.get("winning_trades") or 0)
+                        _np += float(_pv.get("net_pnl") or 0)
+            except Exception:
+                _tt = 0
+            if _tt > 0:
+                m = dict(m)
+                m["total_trades"] = _tt
+                m["winning_trades"] = _wt
+                m["losing_trades"] = max(0, _tt - _wt)
+                m["net_pnl"] = round(_np, 2)
+                m["win_rate"] = round(_wt / _tt * 100, 2)
+                m["loss_rate"] = round(100 - m["win_rate"], 2)
+                m["avg_profit_per_trade"] = round(_np / _tt, 2)
+                m["expectancy"] = m["avg_profit_per_trade"]
+                res["metrics"] = m
         # Stored validation purane validator ka output ho sakta hai (fake
         # drawdown mismatch) - current validator se dobara nikalo.
         try:
