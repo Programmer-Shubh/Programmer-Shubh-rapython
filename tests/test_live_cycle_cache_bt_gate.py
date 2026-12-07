@@ -168,3 +168,35 @@ def test_saved_bt_passes_and_logs_paper_mode(monkeypatch):
     finally:
         db.execute("DELETE FROM paper_trades WHERE strategy_id=?", [sid])
         db.execute("DELETE FROM strategies WHERE id=?", [sid])
+
+
+def test_engine_scan_skips_warmup_and_memoizes_today():
+    """Scan-mode premium: warmup (pichle din) bars par KOI lakehouse/DB
+    query nahi; aaj ke liye per-contract sirf ek baar real print lookup
+    (per-bar hits hi 15s timeout ka root cause the)."""
+    from core.services.backtest_engine import BacktestEngine
+    eng = BacktestEngine(is_live=False)
+    eng._skip_db = True
+    eng._live_signal_scan = True
+    eng._scan_from_date = "2026-12-07"
+    calls = {"lake": 0, "db": 0}
+
+    def fake_lake(date, strike, option_type, anchor_exp=None):
+        calls["lake"] += 1
+        return 123.0
+
+    def fake_db(date, strike, option_type, for_exit=False):
+        calls["db"] += 1
+        return None
+
+    eng._lakehouse_premium = fake_lake
+    eng._db_premium = fake_db
+    # Warmup bars: seedha None, zero queries
+    assert eng._entry_premium("2026-12-04", 26000, 26000, "CE") is None
+    assert eng._close_premium("2026-12-04", 26000, 26000, "CE") is None
+    assert calls == {"lake": 0, "db": 0}, calls
+    # Aaj: pehli lookup lake se, dusri (wahi contract) memo se
+    assert eng._entry_premium("2026-12-07", 26000, 26000, "CE") == 123.0
+    assert eng._entry_premium("2026-12-07", 26050, 26100, "CE") == 123.0
+    assert eng._entry_premium("2026-12-07", 26010, 26000, "CE") == 123.0
+    assert calls["lake"] == 2, calls   # 2 contracts, 2 lookups - 3 nahi

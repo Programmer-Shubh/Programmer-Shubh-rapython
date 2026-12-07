@@ -992,6 +992,12 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
             # print exists, so allow a REAL live chain/broker LTP to price the
             # entry (never a synthetic BS premium). Backtests don't set this.
             eng._allow_live_premium = True
+            # Signal-scan fast path: warmup bars ki pricing skip + aaj ke
+            # contracts memoized (per-bar lakehouse/DB/live-chain hits hi
+            # 15s timeout ka root cause the). Sirf is scan engine par lagta
+            # hai - backtests aur daily gate bilkul unaffected.
+            eng._live_signal_scan = True
+            eng._scan_from_date = today
             # Live worker already enforces `_entry_window_ok_for` (outer);
             # don't double-reject today's signals inside the engine on
             # `entry_time_window` — that produced eval + no `_today_tl`.

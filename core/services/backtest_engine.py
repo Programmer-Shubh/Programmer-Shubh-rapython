@@ -3690,6 +3690,48 @@ class BacktestEngine:
         cache[key] = val
         return val
 
+    def _scan_premium(self, date, strike, option_type, side="e", anchor_exp=None):
+        """Live signal-SCAN pricing (paper worker): real prints only, but
+        memoized per (date, strike, opt, side) for the whole engine run.
+        Pehle har bar par lakehouse+DB+live-chain (12s budget) hit hota tha
+        -> 100 bars par scan 15s+ timeout. Scan me warmup (pichle din) bars
+        ki pricing seedha skip hai (entries sirf aaj filter hote hain);
+        aaj ke liye har contract sirf EK baar real print dhoondha jata hai
+        (lakehouse recorded -> DB -> ek live LTP fetch). Signal detection
+        ke liye kaafi hai; asli order pricing _execute_legs me hoti hai."""
+        _memo = getattr(self, "_scan_prem_memo", None)
+        if _memo is None:
+            _memo = {}
+            self._scan_prem_memo = _memo
+        _mk = (str(date)[:10], float(strike or 0),
+               str(option_type or "").upper(), str(side or "e"),
+               str(anchor_exp or "")[:10])
+        if _mk in _memo:
+            return _memo[_mk]
+        val = None
+        try:
+            val = self._lakehouse_premium(date, strike, option_type,
+                                          anchor_exp=anchor_exp)
+        except Exception:
+            val = None
+        if not val:
+            try:
+                val = self._db_premium(date, strike, option_type,
+                                       for_exit=(str(side) == "c"))
+            except Exception:
+                val = None
+        if not val and bool(getattr(self, "_allow_live_premium", False)):
+            try:
+                val = self._live_contract_cached(strike, option_type, side)
+            except Exception:
+                val = None
+        try:
+            val = float(val) if val and float(val) > 0 else None
+        except Exception:
+            val = None
+        _memo[_mk] = val
+        return val
+
     def _entry_premium(self, date, spot, strike, option_type):
         key = f"{date}_{strike}_{option_type}_e"
         _intra = self._intraday_bar()
@@ -3704,6 +3746,13 @@ class BacktestEngine:
                 return self._intraday_prem_cache[_ckey]
         if not _intra and key in self.premium_cache:
             return self.premium_cache[key]
+        # Live signal scan: warmup bars (scan_from_date se pehle) ki pricing
+        # skip - wahan entries kabhi pick nahi hote, sirf time waste tha.
+        if bool(getattr(self, "_live_signal_scan", False)):
+            _sd = str(getattr(self, "_scan_from_date", "") or "")[:10]
+            if _sd and str(date)[:10] < _sd:
+                return None
+            return self._scan_premium(date, strike, option_type, "e")
         # DATA HONESTY: REAL option prints only (lakehouse tick/1m_chain or
         # local bhavcopy). NEVER a Black-Scholes/synthetic premium. If there is
         # genuinely no real print for the day, return None so the caller skips
@@ -3795,6 +3844,14 @@ class BacktestEngine:
                 return self._intraday_prem_cache[_ckey]
         if not _intra and key in self.premium_cache:
             return self.premium_cache[key]
+        # Live signal scan: warmup bars skip + per-contract memoized print
+        # (per-bar lakehouse/DB/live-chain hits scan ko timeout karte the).
+        if bool(getattr(self, "_live_signal_scan", False)):
+            _sd = str(getattr(self, "_scan_from_date", "") or "")[:10]
+            if _sd and str(date)[:10] < _sd:
+                return None
+            return self._scan_premium(date, strike, option_type, "c",
+                                      anchor_exp=anchor_exp)
         # REAL exit print: lakehouse tick/1m_chain first, then local bhavcopy.
         # Only the last real print at/before this bar's clock is used (no
         # look-ahead); never a modeled Black-Scholes premium.
