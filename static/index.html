@@ -1462,7 +1462,14 @@
     // Delete ke baad saari TTL caches clear karo — warna delete kiya hua trade
     // cache se wapas aa jata hai ("delete karne ke baad dubara dikha raha").
     function _clearTradeCaches(){try{['dashHistCache','dashPosCache','dashCache','dashHistCacheV2','tradeHistCache','dashSummCache'].forEach(k=>localStorage.removeItem(k));}catch(e){}try{_lastOpenTrdHTML=null;}catch(e){}}
-    async function deleteTrade(id){if(!confirm('Delete trade #'+id+'? This cannot be undone.'))return;let r;try{r=await P('/api/trades/'+id,{method:'DELETE'});}catch(e){alert('Delete error: '+e.message);return;}if(!r.error){_clearTradeCaches();loadTrades();try{loadDashPositions();}catch(e){}try{loadDashHistory();}catch(e){}}else alert('Error: '+r.error);}
+    async function deleteTrade(id){if(!confirm('Delete trade #'+id+'? This cannot be undone.'))return;let r;try{
+        // BT rows synthetic hain: id = -(1000000 + strategy_id*10000 + index).
+        // Pehle har row par /api/trades/{id} jata tha -> negative id ka koi
+        // paper row nahi milta -> "deleted" ka jhootha success aur agli load
+        // par row WAPAS. Ab sahi endpoint: saved backtest se row hatao.
+        if(Number(id)<0){const x=Math.abs(Number(id))-1000000;const sid=Math.floor(x/10000),idx=x%10000;r=await P('/api/trades/bt/'+sid+'/'+idx,{method:'DELETE'});}
+        else{r=await P('/api/trades/'+id,{method:'DELETE'});}
+    }catch(e){alert('Delete error: '+e.message);return;}if(!r.error){_clearTradeCaches();loadTrades();try{loadDashPositions();}catch(e){}try{loadDashHistory();}catch(e){}}else alert('Error: '+r.error);}
     async function deleteAllTrades(){
         if(!confirm('POORI Trade History delete karein?\n\n- sabhi paper/live trades\n- saved-backtest history rows\n\nSaved strategies NAHI delete hongi.\nThis cannot be undone.'))return;
         let r;try{r=await P('/api/trades/all',{method:'DELETE'});}catch(e){alert('Delete all error: '+e.message);return;}

@@ -665,6 +665,11 @@ def delete_all_trades():
 
 @router.delete("/{trade_id}")
 def delete_trade(trade_id: int):
+    if trade_id < 0:
+        # BT row (synthetic negative id) - paper_trades me aisi row hoti hi
+        # nahi. Pehle yahan "deleted" ka jhootha success milta tha aur row
+        # agli load par saved result se WAPAS aa jati thi.
+        return {"error": "BT row hai - /api/trades/bt/{strategy_id}/{index} se delete karo"}
     trade_model = TradeModel()
     trade_model.delete_trade(trade_id)
     return {"status": "deleted", "trade_id": trade_id}
