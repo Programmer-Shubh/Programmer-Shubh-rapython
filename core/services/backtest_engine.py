@@ -3715,6 +3715,20 @@ class BacktestEngine:
         except Exception:
             val = None
         if not val:
+            # EXPIRY AUTO-SELECT: leg ki saved monthly expiry (e.g. 29th) par
+            # recorded ticks aksar nahi milte (recorder nearest WEEKLY
+            # expiry 8th ke contracts record karta hai). Scan me pehle
+            # weekly anchor try karo - jo expiry par asli print ho, wahi
+            # chuno; koi default/hardcoded expiry demand nahi.
+            try:
+                from core.services.symbol_resolver import order_expiry as _oe_wk
+                _wk_exp = str(_oe_wk(self.bt_symbol, "weekly") or "")[:10]
+                if _wk_exp and _wk_exp != str(anchor_exp or "")[:10]:
+                    val = self._lakehouse_premium(date, strike, option_type,
+                                                  anchor_exp=_wk_exp)
+            except Exception:
+                val = None
+        if not val:
             try:
                 val = self._db_premium(date, strike, option_type,
                                        for_exit=(str(side) == "c"))

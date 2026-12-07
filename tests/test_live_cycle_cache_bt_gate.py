@@ -261,3 +261,30 @@ def test_scan_premium_chain_map_fallback(monkeypatch):
                                                                "PE": 402.0}}})
     assert eng._entry_premium("2026-12-07", 28623, 28600, "CE") == 609.7
     assert eng._entry_premium("2026-12-07", 28623, 28600, "PE") == 402.0
+
+
+def test_scan_premium_auto_selects_weekly_expiry(monkeypatch):
+    """Expiry auto-select: saved monthly expiry (29th) par recorded print
+    na mile to scan nearest WEEKLY expiry (8th, jiske contracts recorder
+    ne record kiye) par asli print uthaye - koi hardcoded expiry demand
+    nahi."""
+    import core.services.symbol_resolver as sr
+    from core.services.backtest_engine import BacktestEngine
+    eng = BacktestEngine(is_live=False)
+    eng._skip_db = True
+    eng._live_signal_scan = True
+    eng._scan_from_date = "2026-12-07"
+    eng._allow_live_premium = True
+    eng.bt_symbol = "FINNIFTY"
+    eng.bt_expiry = "2026-12-29"
+    seen = []
+
+    def fake_lake(date, strike, option_type, anchor_exp=None):
+        seen.append(anchor_exp)
+        return 555.0 if anchor_exp == "2026-12-08" else None
+
+    eng._lakehouse_premium = fake_lake
+    eng._db_premium = lambda *a, **k: None
+    monkeypatch.setattr(sr, "order_expiry", lambda sym, kind="weekly": "2026-12-08")
+    assert eng._entry_premium("2026-12-07", 28623, 28600, "CE") == 555.0
+    assert seen[0] is None and "2026-12-08" in seen, seen
