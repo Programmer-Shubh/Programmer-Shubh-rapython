@@ -208,3 +208,32 @@ def test_engine_scan_skips_warmup_and_memoizes_today():
     assert eng._entry_premium("2026-12-07", 26050, 26100, "CE") == 123.0
     assert eng._entry_premium("2026-12-07", 26010, 26000, "CE") == 123.0
     assert calls["lake"] == 2, calls   # 2 contracts, 2 lookups - 3 nahi
+
+
+def test_scan_premium_nearest_expiry_fallback(monkeypatch):
+    """bt_expiry (monthly 29th) par live chain miss ho to scan nearest
+    WEEKLY expiry (8th) par real LTP try karta hai - NSE proxy chain me
+    wahi hota hai. Bina iske saari entries no_real_option_premium se skip
+    ho jati thin."""
+    import core.services.contract_pricer as cp
+    from core.services.backtest_engine import BacktestEngine
+    eng = BacktestEngine(is_live=False)
+    eng._skip_db = True
+    eng._live_signal_scan = True
+    eng._scan_from_date = "2026-12-07"
+    eng._allow_live_premium = True
+    eng.bt_symbol = "FINNIFTY"
+    eng.bt_expiry = "2026-12-29"
+    eng._lakehouse_premium = lambda *a, **k: None
+    eng._db_premium = lambda *a, **k: None
+    eng._live_contract_cached = lambda *a, **k: None
+    eng._expiry_for_date = lambda d: "2026-12-08"
+    seen = {}
+
+    def fake_gcl(sym, contracts, expiry="", **k):
+        seen["expiry"] = expiry
+        return {(28600.0, "CE"): 609.7}
+
+    monkeypatch.setattr(cp, "get_contract_ltps", fake_gcl)
+    assert eng._entry_premium("2026-12-07", 28623, 28600, "CE") == 609.7
+    assert seen["expiry"] == "2026-12-08", seen

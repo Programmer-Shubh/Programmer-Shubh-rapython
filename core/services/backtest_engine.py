@@ -3725,6 +3725,21 @@ class BacktestEngine:
                 val = self._live_contract_cached(strike, option_type, side)
             except Exception:
                 val = None
+        if not val and bool(getattr(self, "_allow_live_premium", False)):
+            # Expiry mismatch fix: bt_expiry (leg ki monthly date, e.g. 29th)
+            # par live chain miss hota hai jab NSE proxy chain me sirf
+            # nearest WEEKLY expiry (e.g. 8th) ho. Scan ke liye nearest
+            # real expiry par ek baar try karo (chain map cache hai, sasta).
+            try:
+                _exp2 = str(self._expiry_for_date(str(date)[:10]) or "")[:10]
+                _exp1 = str(getattr(self, "bt_expiry", "") or "")[:10]
+                if _exp2 and _exp2 != _exp1:
+                    from core.services.contract_pricer import get_contract_ltps as _gcl2
+                    _oc2 = (float(strike), str(option_type or "").upper())
+                    _px2 = _gcl2(self.bt_symbol, [_oc2], _exp2) or {}
+                    val = _px2.get(_oc2)
+            except Exception:
+                val = None
         try:
             val = float(val) if val and float(val) > 0 else None
         except Exception:

@@ -1015,6 +1015,7 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
             # hai - backtests aur daily gate bilkul unaffected.
             eng._live_signal_scan = True
             eng._scan_from_date = today
+            eng._live_fetch_budget = 40
             # Live worker already enforces `_entry_window_ok_for` (outer);
             # don't double-reject today's signals inside the engine on
             # `entry_time_window` — that produced eval + no `_today_tl`.
