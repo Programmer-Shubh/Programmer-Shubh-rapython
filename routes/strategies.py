@@ -13,6 +13,8 @@ _ROLL_LAST = 0.0
 _BT_FILL_LOCK = __import__("threading").Lock()
 _BT_FILL_INFLIGHT = set()
 _BT_FILL_ATTEMPT_AT = {}
+_BT_FILL_RETRY_BY = {}
+_last_fill_result = {}
 _BT_FILL_RETRY_S = 45.0
 
 
@@ -605,14 +607,25 @@ def _bt_fill_worker(ids):
     try:
         for _sid in ids:
             try:
-                _generate_and_save_backtest(_sid)
+                _ok = _generate_and_save_backtest(_sid)
+                _last_fill_result[_sid] = bool(_ok)
             except Exception:
-                pass
+                _last_fill_result[_sid] = False
     finally:
         with _BT_FILL_LOCK:
             for _sid in ids:
                 _BT_FILL_INFLIGHT.discard(_sid)
-                _BT_FILL_ATTEMPT_AT[_sid] = _t.time()
+                # Data-pendingFULL (Fyers rate-limit / recorded sync chal raha ho) to
+        # retry jaldi mat karo - warna har list call par slow engine-run fire
+        # hota hai aur 429 aur badhta hai. 3 min cooldown; sync complete hone
+        # par agli list call par result apne aap attach ho jayega.
+        try:
+            _res0 = _last_fill_result.get(_sid)
+        except Exception:
+            _res0 = None
+        _BT_FILL_ATTEMPT_AT[_sid] = _t.time()
+        if _res0 is False:
+            _BT_FILL_RETRY_BY[_sid] = _t.time() + 180.0
 
 
 def ensure_saved_backtests(strategy_ids=None) -> bool:
@@ -636,6 +649,7 @@ def ensure_saved_backtests(strategy_ids=None) -> bool:
     with _BT_FILL_LOCK:
         pending = [i for i in ids
                    if i not in _BT_FILL_INFLIGHT
+                   and now >= float(_BT_FILL_RETRY_BY.get(i, 0) or 0)
                    and now - float(_BT_FILL_ATTEMPT_AT.get(i, 0) or 0) >= _BT_FILL_RETRY_S]
         if not pending:
             return False
@@ -2096,6 +2110,18 @@ def strategy_saved_result(strat_id: int):
                            " Ye result history archive se wapas laya gaya hai.").strip()
         res["strategy_id"] = strat_id
         res["strategy_name"] = row.get("name") or ""
+        # Stored `validation` purane validator ka output ho sakta hai
+        # (e.g. cumulative equity curve par fake 99.79% drawdown mismatch)
+        # - serve karte waqt current validator se recompute karo, warna UI
+        # hamesha purani galat warning dikhata rehta hai.
+        try:
+            if isinstance(res.get("validation"), dict):
+                from routes.strategy_builder import _validate_result as _vres
+                _per_sym = res.get("per_symbol") or {}
+                _tl_all = res.get("trade_list") or (res.get("metrics") or {}).get("trade_list") or []
+                res["validation"] = _vres(res.get("metrics") or {}, _per_sym, _tl_all)
+        except Exception:
+            pass
         # Purane engine ka saved result? (v2 ke fake 100%-win jaise) -
         # badge dikhao + note saaf bolo, warna user ko laga rahega sahi hai.
         res["stale_engine"] = _stored_engine_stale(res)
