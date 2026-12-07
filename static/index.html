@@ -457,6 +457,8 @@
                             <div class="d-flex gap-1 mb-2"><input type="date" id="eb-start" class="form-control form-control-sm" onchange="ebUpdateSummary()"><input type="date" id="eb-end" class="form-control form-control-sm" onchange="ebUpdateSummary()"></div>
                             <label class="form-label small mb-1" id="eb-sltp-label">SL / TP (premium points)</label>
                             <div class="d-flex gap-1"><input type="number" id="eb-sl" class="form-control form-control-sm" placeholder="SL pts" value="50" onchange="ebUpdateSummary()"><input type="number" id="eb-tp" class="form-control form-control-sm" placeholder="TP pts" value="120" onchange="ebUpdateSummary()"></div>
+                            <label class="form-label small mb-1 mt-2" for="eb-mtpd">Max Trades / Day <span class="text-muted">(2, 5 … -1 = unlimited)</span></label>
+                            <input type="number" id="eb-mtpd" class="form-control form-control-sm" min="-1" step="1" placeholder="2, 5 ya -1" value="5" onchange="ebUpdateSummary()">
                             <!-- Trade Direction control hata diya gaya (user demand):
                                  Quick Template + legs hi direction decide karte
                                  hain. Engine ke liye hidden value rakha hai. -->
@@ -2649,6 +2651,15 @@ let _lastOpenTrdHTML = null;
         document.getElementById('s-momentum').value=0;
         document.getElementById('r-lots').value=1;
         try{document.getElementById('r-slb').value=0;}catch(e){}
+        // Date Range ko default par wapas: end = aaj-2 din, start = end-20 din
+        // (pehle edit ke baad purani strategy ki dates builder me reh jati thin).
+        try{
+            const {start,end}=_defaultDateRange();
+            const es=document.getElementById('eb-start'), ee=document.getElementById('eb-end');
+            if(es)es.value=start; if(ee)ee.value=end;
+            const mx=document.getElementById('eb-mtpd'); if(mx)mx.value=5;
+            try{ebUpdateSummary();}catch(e){}
+        }catch(e){}
         // Rulebook default profiles (Buy 2/day, Sell 5/day; trailing 5-pt step).
         try{_rbCustom.clear();_rbIndCustom.clear();}catch(e){}
         try{_applyOptionBuyDefaults(true);}catch(e){}
@@ -3039,7 +3050,8 @@ let _lastOpenTrdHTML = null;
         const _tpU=(_tpu==='pct')?'%':((_tpu==='rs')?'₹':'premium pts');
         const _sltpLbl=document.getElementById('eb-sltp-label');
         if(_sltpLbl)_sltpLbl.textContent='SL / TP ('+((_slu==='rs'||_tpu==='rs')?'₹ amount':((_slu==='pct'||_tpu==='pct')?'% of premium':'premium points'))+')';
-        if(el) el.innerHTML='<strong>Summary:</strong> '+sym+' · '+tf+' · '+(inds.join(', ')||'SuperTrend')+' · '+mode+' · Direction: '+dir+' · SL '+sl+' '+_slU+' / TP '+tp+' '+_tpU+' · '+from+' → '+to+
+        const _mtpdS=_mtpdVal();
+        if(el) el.innerHTML='<strong>Summary:</strong> '+sym+' · '+tf+' · '+(inds.join(', ')||'SuperTrend')+' · '+mode+' · Direction: '+dir+' · SL '+sl+' '+_slU+' / TP '+tp+' '+_tpU+' · Max trades/day: '+(_mtpdS<0?'unlimited':_mtpdS)+' · '+from+' → '+to+
             '<br>'+ewTxt+' · <span class="text-muted">naye entries isi window me; exits poori session tak</span>'+
             '<br><strong>Legs ('+legs.length+'):</strong> '+(legs.join(' + ')||'none — Add Leg ya template chuno')+dirHint+' · Payoff aur backtest results neeche apne aap update hote hain.';
         // BSE-only index: backtest se pehle hi saaf warning (NSE bhavcopy me
@@ -3081,7 +3093,11 @@ let _lastOpenTrdHTML = null;
     let _posSpot=0, _posLot=0, _posStep=50, _posExpiry='', _posCtxSym='', _posCtxHint='', _posCtxSrc='';
     // Default backtest range (user rule): END = aaj se 2 din PEHLE (market ka
     // pura available data), START = end se 20 din pehle.
-    function _defaultDateRange(){const end=new Date(Date.now()-2*86400000);const start=new Date(end.getTime()-20*86400000);return {start:start.toISOString().split('T')[0],end:end.toISOString().split('T')[0]};}
+    function _ymdLocal(d){const p=n=>String(n).padStart(2,'0');return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate());}
+    // Default date range (user rule): end = aaj se 2 din PEHLE, start = end se
+    // 20 din pehle. Local date use hoti hai - toISOString UTC tha isliye IST
+    // 00:00-05:29 me ek din pehle ki date aa jati thi.
+    function _defaultDateRange(){const end=new Date(Date.now()-2*86400000);const start=new Date(end.getTime()-20*86400000);return {start:_ymdLocal(start),end:_ymdLocal(end)};}
     function posFillDates(){try{
         const {start,end}=_defaultDateRange();
         const es=document.getElementById('eb-start'), ee=document.getElementById('eb-end');
@@ -3405,6 +3421,17 @@ let _lastOpenTrdHTML = null;
             {x:[spot],y:[0],mode:'markers',marker:{color:'#dc3545',size:10},name:'Spot'}
         ],{xaxis:{title:'Spot at Expiry'},yaxis:{title:'P&L (₹)'},shapes:[{type:'line',x0:xs[0],x1:xs[xs.length-1],y0:0,y1:0,line:{color:'#6c757d',dash:'dash'}}],margin:{t:10,b:40,l:60,r:20},paper_bgcolor:'#fff',plot_bgcolor:'#fff'},{displayModeBar:false});}catch(e){}
     }
+    // Max trades/day input (eb-mtpd): khaali ho to saved value, warna 5.
+    // -1 = unlimited (engine/worker isi ko respect karte hain).
+    function _mtpdVal(){
+        try{
+            const raw=document.getElementById('eb-mtpd')?.value;
+            if(raw!==''&&raw!=null){const n=parseInt(raw);if(!isNaN(n))return Math.max(-1,n);}
+            if(window._posSavedRisk&&window._posSavedRisk.max_trades_per_day!=null)
+                return parseInt(window._posSavedRisk.max_trades_per_day);
+        }catch(e){}
+        return 5;
+    }
     function posReq(){
         // SINGLE SOURCE: Easy Builder (eb-*) — symbol/dates/SL/TP/mode/indicators.
         // Legs: multi-leg table se; koi leg na ho to Easy Builder ki single leg.
@@ -3424,7 +3451,7 @@ let _lastOpenTrdHTML = null;
             direction:direction,
             indicators:inds,legs:legs,
             advanced:{data_mode:'tick',trade_mode:mode,timeframe:(document.getElementById('eb-tf')?.value||'5m'),entry_time:'09:35',exit_time:'15:15',entry_window:posEntryWindow(),expiry:(legs[0]&&legs[0].expiry)||'weekly',direction:direction,structure_bias:posStructureBias(),strike_step:_posStep||0,lot_size:_posLot||0},
-            risk:{..._prevRisk, max_trades_per_day:(window._posSavedRisk&&window._posSavedRisk.max_trades_per_day!=null?window._posSavedRisk.max_trades_per_day:5),daily_stop_loss:sl,daily_take_profit:tp,daily_stop_loss_pct:0,daily_take_profit_pct:0,sl_unit:(window._posSlUnit||'pt'),tp_unit:(window._posTpUnit||'pt')}};
+            risk:{..._prevRisk, max_trades_per_day:_mtpdVal(),daily_stop_loss:sl,daily_take_profit:tp,daily_stop_loss_pct:0,daily_take_profit_pct:0,sl_unit:(window._posSlUnit||'pt'),tp_unit:(window._posTpUnit||'pt')}};
     }
     // Exit reasons readable in both the compact builder results and the full
     // results table: SL/Target must never look blank or ambiguous.
@@ -3805,6 +3832,7 @@ let _lastOpenTrdHTML = null;
             const tp=(rm.tp_unit==='pct')?rm.daily_take_profit_pct:(rm.daily_take_profit);
             if(sl!=null)set('eb-sl',sl);
             if(tp!=null)set('eb-tp',tp);
+            set('eb-mtpd',(rm.max_trades_per_day!=null?rm.max_trades_per_day:5));
             set('eb-direction',ao.direction||'both');
             // Entry window (IST)
             const ew=ao.entry_window||{};
@@ -4159,6 +4187,8 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
               +'<div class="col-5"><label class="form-label small">SL Unit</label><select class="form-select form-select-sm" id="sltp-slu"><option value="pt"'+(savedSlu==='pt'?' selected':'')+'>points</option><option value="rs"'+(savedSlu==='rs'?' selected':'')+'>₹ rs total</option><option value="pct"'+(savedSlu==='pct'?' selected':'')+'>%</option></select></div>'
               +'<div class="col-7"><label class="form-label small">Target (TP)</label><input type="number" step="0.01" min="0.01" class="form-control form-control-sm" id="sltp-tp" value="'+tpVal+'"></div>'
               +'<div class="col-5"><label class="form-label small">TP Unit</label><select class="form-select form-select-sm" id="sltp-tpu"><option value="pt"'+(savedTpu==='pt'?' selected':'')+'>points</option><option value="rs"'+(savedTpu==='rs'?' selected':'')+'>₹ rs total</option><option value="pct"'+(savedTpu==='pct'?' selected':'')+'>%</option></select></div>'
+              +'<div class="col-7"><label class="form-label small">Max Trades / Day</label><input type="number" min="-1" step="1" class="form-control form-control-sm" id="sltp-max" value="'+((rm.max_trades_per_day!=null)?rm.max_trades_per_day:5)+'"></div>'
+              +'<div class="col-5 d-flex align-items-end"><span class="small text-muted">-1 = unlimited</span></div>'
               +'</div>'
               +'<div class="small text-muted mt-2">Target 20rs = ₹20 total rupees; 20 pts = premium move; % = premium percent. Saved + reloaded. Execution uses `sltp_unit` + `sltp_premium_level`.</div>'
               +'<button class="btn btn-primary w-100 mt-3" onclick="saveStratSltp('+id+')">Save SL/TP (DB me)</button>'
@@ -4174,7 +4204,9 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
             const slu=(document.getElementById('sltp-slu')?.value||'pt');
             const tpu=(document.getElementById('sltp-tpu')?.value||'pt');
             if(!(sl>0)||!(tp>0)){alert('SL aur TP dono 0 se bade hone chahiye');return;}
-            const r=await P('/api/strategies/'+id+'/sltp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sl:sl,sl_unit:slu,tp:tp,tp_unit:tpu})});
+            const mxRaw=document.getElementById('sltp-max')?.value;
+            const mx=(mxRaw!==''&&mxRaw!=null)?parseInt(mxRaw):null;
+            const r=await P('/api/strategies/'+id+'/sltp',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({sl:sl,sl_unit:slu,tp:tp,tp_unit:tpu},(mx!=null&&!isNaN(mx))?{max_trades_per_day:mx}:{}))});
             if(r.error){alert('Error: '+r.error);return;}
             document.getElementById('sltpModal')?.remove();
             showToast('Strategy #'+id+' SL/TP save ho gaya - execution ab inhi DB values ko use karega','success');

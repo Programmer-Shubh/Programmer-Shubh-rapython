@@ -40,7 +40,8 @@ def _rm(sid):
 
 
 def test_sltp_endpoint_saves_percent_and_mirrors_legs():
-    sid = _seed({"daily_stop_loss": 1500, "daily_take_profit": 3000})
+    sid = _seed({"daily_stop_loss": 1500, "daily_take_profit": 3000,
+                 "max_trades_per_day": 5})
     out = update_strategy_sltp(sid, SltpUpdateRequest(
         sl=35, sl_unit="pct", tp=65, tp_unit="pct"))
     assert out.get("status") == "updated", out
@@ -48,8 +49,22 @@ def test_sltp_endpoint_saves_percent_and_mirrors_legs():
     assert rm["daily_stop_loss_pct"] == 35.0 and rm["daily_stop_loss"] == 0
     assert rm["daily_take_profit_pct"] == 65.0 and rm["daily_take_profit"] == 0
     assert legs[0]["stop_loss"] == "35.0%" and legs[0]["take_profit"] == "65.0%"
-    # unlimited by default - the edit must not resurrect a daily cap
-    assert rm["max_trades_per_day"] == -1
+    # SL/TP edit user ki max-trades cap ko udaye nahi (pehle -1 ho jata tha)
+    assert rm["max_trades_per_day"] == 5, rm
+
+
+def test_sltp_endpoint_sets_max_trades_per_day():
+    sid = _seed({"daily_stop_loss": 1500, "daily_take_profit": 3000})
+    out = update_strategy_sltp(
+        sid, SltpUpdateRequest(max_trades_per_day=2))
+    assert out.get("status") == "updated", out
+    assert out.get("max_trades_per_day") == 2, out
+    rm, _ = _rm(sid)
+    assert rm["max_trades_per_day"] == 2, rm
+    # -1 = unlimited bhi allowed
+    update_strategy_sltp(sid, SltpUpdateRequest(max_trades_per_day=-1))
+    rm, _ = _rm(sid)
+    assert rm["max_trades_per_day"] == -1, rm
 
 
 def test_sltp_endpoint_saves_rupees():

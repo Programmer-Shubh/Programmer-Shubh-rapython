@@ -1229,6 +1229,9 @@ class SltpUpdateRequest(BaseModel):
     tp: Optional[float] = None
     sl_unit: Optional[str] = None  # "pct" or "rs"
     tp_unit: Optional[str] = None
+    # Max trades per day (2, 5, ...; -1 = unlimited). Builder + saved-strategy
+    # edit dono se set hota hai - engine/worker isi cap ko respect karte hain.
+    max_trades_per_day: Optional[int] = None
 
 
 class LiveToggleRequest(BaseModel):
@@ -1302,10 +1305,21 @@ def update_strategy_sltp(strat_id: int, req: SltpUpdateRequest):
             return "pt"
         return fallback
 
-    if req.sl is None and req.tp is None:
-        return {"error": "SL ya TP me se kam se kam ek value bhejo"}
+    if req.sl is None and req.tp is None and req.max_trades_per_day is None:
+        return {"error": "SL, TP ya max trades - kam se kam ek value bhejo"}
 
     resp = {"id": strat_id, "status": "updated"}
+
+    if req.max_trades_per_day is not None:
+        try:
+            from utils.helpers import norm_max_trades_per_day as _nmtd_s
+            _mx = _nmtd_s(req.max_trades_per_day, -1)
+        except Exception:
+            _mx = int(req.max_trades_per_day)
+        if _mx < -1:
+            return {"error": "Max trades per day -1 (unlimited) ya 0+ hona chahiye"}
+        rm["max_trades_per_day"] = _mx
+        resp["max_trades_per_day"] = _mx
 
     if req.sl is not None:
         sl_v = float(req.sl)
@@ -1370,8 +1384,9 @@ def update_strategy_sltp(strat_id: int, req: SltpUpdateRequest):
         rm["tp_unit"] = tp_u
         resp.update({"tp": tp_v, "tp_unit": tp_u})
 
-    # Daily trade-count cap removed: an edited strategy runs unconstrained.
-    rm["max_trades_per_day"] = -1
+    # NOTE: pehle yahan har SL/TP edit par max_trades_per_day=-1 (unlimited)
+    # ho jata tha - user ki set ki hui cap chupke se ud jati thi. Ab sirf
+    # tab badalta hai jab request me explicitly bheja jaye (upar handle).
 
     db.execute(
         "UPDATE strategies SET risk_management=?, legs=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
