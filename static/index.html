@@ -455,8 +455,16 @@
                             <select id="eb-mode" class="form-select form-select-sm mb-2" onchange="ebUpdateSummary()"><option value="intraday">Intraday</option><option value="positional">Positional</option></select>
                             <label class="form-label small mb-1">Date Range</label>
                             <div class="d-flex gap-1 mb-2"><input type="date" id="eb-start" class="form-control form-control-sm" onchange="ebUpdateSummary()"><input type="date" id="eb-end" class="form-control form-control-sm" onchange="ebUpdateSummary()"></div>
-                            <label class="form-label small mb-1" id="eb-sltp-label">SL / TP (premium points)</label>
-                            <div class="d-flex gap-1"><input type="number" id="eb-sl" class="form-control form-control-sm" placeholder="SL pts" value="50" onchange="ebUpdateSummary()"><input type="number" id="eb-tp" class="form-control form-control-sm" placeholder="TP pts" value="120" onchange="ebUpdateSummary()"></div>
+                            <label class="form-label small mb-1" id="eb-sltp-label">SL / TP</label>
+                            <!-- Unit selectable: points / ₹ amount / %. Saved strategy ₹ me ho tab bhi user points chun sakta hai. -->
+                            <div class="d-flex gap-1 mb-1">
+                                <input type="number" id="eb-sl" class="form-control form-control-sm" placeholder="SL" value="50" onchange="ebUpdateSummary()">
+                                <select id="eb-sl-unit" class="form-select form-select-sm" style="max-width:96px" onchange="try{window._posSlUnit=this.value;}catch(e){};ebUpdateSummary()" title="SL unit: premium points / ₹ amount / % of premium"><option value="pt">points</option><option value="rs">₹ amount</option><option value="pct">%</option></select>
+                            </div>
+                            <div class="d-flex gap-1">
+                                <input type="number" id="eb-tp" class="form-control form-control-sm" placeholder="TP" value="120" onchange="ebUpdateSummary()">
+                                <select id="eb-tp-unit" class="form-select form-select-sm" style="max-width:96px" onchange="try{window._posTpUnit=this.value;}catch(e){};ebUpdateSummary()" title="TP unit: premium points / ₹ amount / % of premium"><option value="pt">points</option><option value="rs">₹ amount</option><option value="pct">%</option></select>
+                            </div>
                             <label class="form-label small mb-1 mt-2" for="eb-mtpd">Max Trades / Day <span class="text-muted">(2, 5 … -1 = unlimited)</span></label>
                             <input type="number" id="eb-mtpd" class="form-control form-control-sm" min="-1" step="1" placeholder="2, 5 ya -1" value="5" onchange="ebUpdateSummary()">
                             <!-- Trade Direction control hata diya gaya (user demand):
@@ -2658,6 +2666,8 @@ let _lastOpenTrdHTML = null;
             const es=document.getElementById('eb-start'), ee=document.getElementById('eb-end');
             if(es)es.value=start; if(ee)ee.value=end;
             const mx=document.getElementById('eb-mtpd'); if(mx)mx.value=5;
+            const su=document.getElementById('eb-sl-unit'); if(su)su.value='pt';
+            const tu=document.getElementById('eb-tp-unit'); if(tu)tu.value='pt';
             try{ebUpdateSummary();}catch(e){}
         }catch(e){}
         // Rulebook default profiles (Buy 2/day, Sell 5/day; trailing 5-pt step).
@@ -3045,7 +3055,7 @@ let _lastOpenTrdHTML = null;
         // Unit ek hi rakho: summary, input label aur execution teeno me.
         // Saved strategy ki unit (pt/rs/pct) hi dikhao - hamesha "pts" kehne
         // se ₹ wali values premium points lagti thi aur scaling confuse hoti thi.
-        const _slu=window._posSlUnit||'pt', _tpu=window._posTpUnit||'pt';
+        const _slu=_slUnitSel(), _tpu=_tpUnitSel();
         const _slU=(_slu==='pct')?'%':((_slu==='rs')?'₹':'premium pts');
         const _tpU=(_tpu==='pct')?'%':((_tpu==='rs')?'₹':'premium pts');
         const _sltpLbl=document.getElementById('eb-sltp-label');
@@ -3421,6 +3431,9 @@ let _lastOpenTrdHTML = null;
             {x:[spot],y:[0],mode:'markers',marker:{color:'#dc3545',size:10},name:'Spot'}
         ],{xaxis:{title:'Spot at Expiry'},yaxis:{title:'P&L (₹)'},shapes:[{type:'line',x0:xs[0],x1:xs[xs.length-1],y0:0,y1:0,line:{color:'#6c757d',dash:'dash'}}],margin:{t:10,b:40,l:60,r:20},paper_bgcolor:'#fff',plot_bgcolor:'#fff'},{displayModeBar:false});}catch(e){}
     }
+    // SL/TP unit: builder ka select pehle, phir saved unit, default points.
+    function _slUnitSel(){try{return document.getElementById('eb-sl-unit')?.value||window._posSlUnit||'pt';}catch(e){return window._posSlUnit||'pt';}}
+    function _tpUnitSel(){try{return document.getElementById('eb-tp-unit')?.value||window._posTpUnit||'pt';}catch(e){return window._posTpUnit||'pt';}}
     // Max trades/day input (eb-mtpd): khaali ho to saved value, warna 5.
     // -1 = unlimited (engine/worker isi ko respect karte hain).
     function _mtpdVal(){
@@ -3451,7 +3464,7 @@ let _lastOpenTrdHTML = null;
             direction:direction,
             indicators:inds,legs:legs,
             advanced:{data_mode:'tick',trade_mode:mode,timeframe:(document.getElementById('eb-tf')?.value||'5m'),entry_time:'09:35',exit_time:'15:15',entry_window:posEntryWindow(),expiry:(legs[0]&&legs[0].expiry)||'weekly',direction:direction,structure_bias:posStructureBias(),strike_step:_posStep||0,lot_size:_posLot||0},
-            risk:{..._prevRisk, max_trades_per_day:_mtpdVal(),daily_stop_loss:sl,daily_take_profit:tp,daily_stop_loss_pct:0,daily_take_profit_pct:0,sl_unit:(window._posSlUnit||'pt'),tp_unit:(window._posTpUnit||'pt')}};
+            risk:{..._prevRisk, max_trades_per_day:_mtpdVal(),daily_stop_loss:sl,daily_take_profit:tp,daily_stop_loss_pct:0,daily_take_profit_pct:0,sl_unit:_slUnitSel(),tp_unit:_tpUnitSel()}};
     }
     // Exit reasons readable in both the compact builder results and the full
     // results table: SL/Target must never look blank or ambiguous.
@@ -3826,6 +3839,7 @@ let _lastOpenTrdHTML = null;
             try{window._posSavedAdvanced=ao||{};}catch(e){}
             try{window._posSavedRisk=rm||{};}catch(e){}
             try{window._posSlUnit=(rm.sl_unit||'pt');window._posTpUnit=(rm.tp_unit||'pt');}catch(e){}
+            set('eb-sl-unit',rm.sl_unit||'pt');set('eb-tp-unit',rm.tp_unit||'pt');
             // SL/TP: saved `pt` uses `daily_*`, `pct` uses `daily_*_pct`;
             // `rs` uses `daily_*` total rupees + `_pos*Unit=rs`. 
             const sl=(rm.sl_unit==='pct')?rm.daily_stop_loss_pct:(rm.daily_stop_loss);
