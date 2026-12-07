@@ -455,7 +455,7 @@
                             <select id="eb-mode" class="form-select form-select-sm mb-2" onchange="ebUpdateSummary()"><option value="intraday">Intraday</option><option value="positional">Positional</option></select>
                             <label class="form-label small mb-1">Date Range</label>
                             <div class="d-flex gap-1 mb-2"><input type="date" id="eb-start" class="form-control form-control-sm" onchange="ebUpdateSummary()"><input type="date" id="eb-end" class="form-control form-control-sm" onchange="ebUpdateSummary()"></div>
-                            <label class="form-label small mb-1">SL / TP (premium points)</label>
+                            <label class="form-label small mb-1" id="eb-sltp-label">SL / TP (premium points)</label>
                             <div class="d-flex gap-1"><input type="number" id="eb-sl" class="form-control form-control-sm" placeholder="SL pts" value="50" onchange="ebUpdateSummary()"><input type="number" id="eb-tp" class="form-control form-control-sm" placeholder="TP pts" value="120" onchange="ebUpdateSummary()"></div>
                             <!-- Trade Direction control hata diya gaya (user demand):
                                  Quick Template + legs hi direction decide karte
@@ -1747,7 +1747,7 @@ let _lastOpenTrdHTML = null;
             const covTxt=Object.keys(cov).map(k=>{const c=cov[k]||{};return `${k}: ${c.days_with_data||0}/${c.trading_days||0}d, ${c.candles||0} candles`;}).join(' | ')||'—';
             const rej=Object.entries(dg.rejected||{}).map(([k,v])=>`${k}: ${v}`).join(', ')||'koi nahi';
             const vBadge=vv.ok==null?'':(vv.ok?'<span class="badge bg-success">Math OK</span>':'<span class="badge bg-warning text-dark">PARTIAL DATA</span>');
-            return `<div class="alert alert-light border py-2 mb-2 small"><strong><i class="bi bi-activity"></i> Diagnostics:</strong> Signals evaluated ${dg.signals_evaluated||0} → generated ${dg.signals_generated||0} (BUY ${dg.signals_buy||0} / SELL ${dg.signals_sell||0}) | Rejected (${rej})<br>Coverage: ${covTxt} ${vBadge}${(vv.failed||[]).length?` <span class="text-danger">${vv.failed.join('; ')}</span>`:''}</div>`;
+            return `<div class="alert alert-light border py-2 mb-2 small"><strong><i class="bi bi-activity"></i> Diagnostics:</strong> Signals evaluated ${dg.signals_evaluated||0} → entries generated (incl. still-open) ${dg.signals_generated||0} (BUY ${dg.signals_buy||0} / SELL ${dg.signals_sell||0}) | Rejected (${rej})<br>Coverage: ${covTxt} ${vBadge}${(vv.failed||[]).length?` <span class="text-danger">${vv.failed.join('; ')}</span>`:''}</div>`;
         }catch(e){return '';}}
     // Extra routing/risk diagnostics for the FULL results card (0 trades me bhi).
     // diagHtml() purana compact hai; ye naye fields (user rule 27-11) dikhata hai.
@@ -3000,7 +3000,15 @@ let _lastOpenTrdHTML = null;
         const ew=posEntryWindow();
         const ewTxt='Entry Window: '+ew.start+'–'+ew.end+' IST'+(ew.label&&ew.label!=='Custom'?(' ('+ew.label+')'):'');
         const el=document.getElementById('eb-summary');
-        if(el) el.innerHTML='<strong>Summary:</strong> '+sym+' · '+tf+' · '+(inds.join(', ')||'SuperTrend')+' · '+mode+' · Direction: '+dir+' · SL '+sl+' pts / TP '+tp+' pts · '+from+' → '+to+
+        // Unit ek hi rakho: summary, input label aur execution teeno me.
+        // Saved strategy ki unit (pt/rs/pct) hi dikhao - hamesha "pts" kehne
+        // se ₹ wali values premium points lagti thi aur scaling confuse hoti thi.
+        const _slu=window._posSlUnit||'pt', _tpu=window._posTpUnit||'pt';
+        const _slU=(_slu==='pct')?'%':((_slu==='rs')?'₹':'premium pts');
+        const _tpU=(_tpu==='pct')?'%':((_tpu==='rs')?'₹':'premium pts');
+        const _sltpLbl=document.getElementById('eb-sltp-label');
+        if(_sltpLbl)_sltpLbl.textContent='SL / TP ('+((_slu==='rs'||_tpu==='rs')?'₹ amount':((_slu==='pct'||_tpu==='pct')?'% of premium':'premium points'))+')';
+        if(el) el.innerHTML='<strong>Summary:</strong> '+sym+' · '+tf+' · '+(inds.join(', ')||'SuperTrend')+' · '+mode+' · Direction: '+dir+' · SL '+sl+' '+_slU+' / TP '+tp+' '+_tpU+' · '+from+' → '+to+
             '<br>'+ewTxt+' · <span class="text-muted">naye entries isi window me; exits poori session tak</span>'+
             '<br><strong>Legs ('+legs.length+'):</strong> '+(legs.join(' + ')||'none — Add Leg ya template chuno')+dirHint+' · Payoff aur backtest results neeche apne aap update hote hain.';
         // BSE-only index: backtest se pehle hi saaf warning (NSE bhavcopy me
@@ -3493,7 +3501,7 @@ let _lastOpenTrdHTML = null;
             const line1='<div class="small"><strong>Data:</strong> '+((p.symbols||posSymbols()).join(', ')||'—')+
                 ' · '+reqTf+(reqTf!==execTf?(' → '+execTf):'')+' · '+String(res.data_source||'—')+
                 (covTxt?(' · '+covTxt):'')+'</div>';
-            const line2='<div class="small"><strong>Signals:</strong> Generated: '+(di.signals_generated||0)+
+            const line2='<div class="small"><strong>Signals:</strong> Entries generated (incl. still-open): '+(di.signals_generated||0)+
                 ' → Window-filtered: '+(di.signals_outside_entry_window||0)+
                 ' → Rule-blocked: '+(di.signals_blocked_rules||0)+
                 ' → Executed: '+(di.trades_executed||0)+

@@ -438,6 +438,93 @@ def test_builder_get_bars_merges_persisted_after_restart(monkeypatch):
     assert _dup and _dup[0]["close_price"] == 25780.0   # memory wins
 
 
+def test_close_position_loss_not_tagged_target():
+    """Target tagging sacchai: net loss par exit ko "target" NAHI dikhana
+    (slippage/charges ke baad entry se neeche nikle to exit_loss)."""
+    from core.services.backtest_engine import BacktestEngine
+    eng = BacktestEngine(is_live=False)
+    eng._skip_db = True
+    entry = {"strike": "25750", "price": 201.0, "quantity": 50,
+             "costs": {"total": 10.0}, "total_cost": 201.0 * 50 + 10.0,
+             "spot": 25750.0,
+             "legs": [{"option_type": "CE", "strike": 25750, "type": "buy", "lots": 1}]}
+    exits = []
+    eng._close_position([], exits, entry, 196.0, "target", "2026-12-07", 50, "buy",
+                        trigger="TP@226.45")
+    assert exits[-1]["pnl"] < 0, exits
+    assert exits[-1]["reason"] == "exit_loss", exits
+    assert exits[-1]["exit_status"] == "exit_loss", exits
+    exits2 = []
+    eng._close_position([], exits2, entry, 230.0, "target", "2026-12-07", 50, "buy")
+    assert exits2[-1]["pnl"] > 0 and exits2[-1]["reason"] == "target", exits2
+
+
+def test_engine_post_sl_fresh_setup_block():
+    """SL hit ke baad same day dobara entry tabhi jab setup reset hokar
+    naya signal bane (sustained condition par turant re-entry BLOCK)."""
+    from core.services.backtest_engine import BacktestEngine
+
+    def _bar(d, t, c):
+        return {"trade_date": d, "bar_time": t, "open_price": c - 2,
+                "high_price": c + 3, "low_price": c - 3, "close_price": c, "volume": 0}
+
+    bars = []
+    px = 25200.0
+    for i in range(40):
+        c = px - i * 3.0
+        bars.append(_bar("2026-12-04", f"{9+i//12:02d}:{(15+i*5)%60:02d}", c))
+    for i in range(70):
+        c = 25080.0 + i * 5.0
+        bars.append(_bar("2026-12-07", f"{9+i//12:02d}:{(15+i*5)%60:02d}", c))
+    eng = BacktestEngine(is_live=False)
+    eng._skip_db = True
+
+    def _prem(date, spot, strike, opt, anchor_exp=None):
+        # 11:00 wale bar par premium crash -> SL hit; baaki sab 100.
+        return 40.0 if str(getattr(eng, "_cur_bar_time", ""))[:5] == "11:00" else 100.0
+
+    eng._entry_premium = lambda date, spot, strike, opt: _prem(date, spot, strike, opt)
+    eng._close_premium = lambda date, spot, strike, opt, anchor_exp=None: _prem(
+        date, spot, strike, opt, anchor_exp)
+    _orig_enter = eng._enter_single
+    calls = []
+
+    def _spy(date, spot, symbol, leg, ss, dt_, od):
+        calls.append((str(date)[:10], str(getattr(eng, "_cur_bar_time", ""))[:5]))
+        return _orig_enter(date, spot, symbol, leg, ss, dt_, od)
+
+    eng._enter_single = _spy
+    inds = [{"id": "supertrend", "params": {"period": 10, "multiplier": 3}}]
+    legs = [{"option_type": "CE", "transaction": "buy", "lots": 1,
+             "strike_selection": "atm", "otm_distance": 0, "expiry": "weekly"}]
+    adv = {"trade_mode": "intraday", "timeframe": "5m", "entry_time": "09:35",
+           "exit_time": "15:15"}
+    risk = {"daily_stop_loss": 50, "daily_take_profit": 80, "sl_unit": "pt",
+            "tp_unit": "pt", "max_trades_per_day": 5}
+    res = eng.run(bars, "NIFTY", bars[0]["trade_date"], "2026-12-07",
+                  inds, [], [], legs, adv, risk, is_live=False)
+    today_calls = [c for c in calls if c[0] == "2026-12-07"]
+    # SL 11:00 par hit hota hai; uske baad turant re-entry BLOCK hai -
+    # agli entry sirf fresh reset (condition False -> True) ke baad aati hai.
+    def _mins(t):
+        h, m = t.split(":")
+        return int(h) * 60 + int(m)
+    assert today_calls and _mins(today_calls[0][1]) < _mins("11:00"), today_calls
+    assert all(_mins(c[1]) >= _mins("12:00") for c in today_calls[1:]), today_calls
+
+
+def test_validate_drawdown_cumulative_curve():
+    """Cumulative-PnL equity curve par validator ka DD ~100% fake nahi
+    hona chahiye (calc=100.24 shown=0.25 mismatch bug)."""
+    from routes.strategy_builder import _validate_result
+    m = {"total_trades": 0, "winning_trades": 0, "net_pnl": -10024.0,
+         "win_rate": 0.0, "avg_win": 0.0, "avg_loss": 0.0, "expectancy": 0.0,
+         "max_drawdown": 1.0024, "equity_curve": [-5000.0, -10024.0]}
+    v = _validate_result(m, {}, [])
+    assert "drawdown reconcile" in (v.get("passed") or []), v
+    assert not any("drawdown mismatch" in f for f in (v.get("failed") or [])), v
+
+
 def test_nearest_weekly_expiry_two_day_roll():
     """2-day roll: expiry bar-date ke 2 din ke andar ho to next weekly."""
     from core.services.backtest_engine import BacktestEngine

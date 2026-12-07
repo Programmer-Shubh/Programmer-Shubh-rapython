@@ -481,6 +481,12 @@ class BacktestEngine:
         pending_entry_signal_time = None  # Signal bar time (candle close)
         pending_auto_buy = None
         daily_trades = 0
+        # Post-SL fresh-setup block state (user demand): SL/trailing exit ke
+        # baad same day dobara entry tabhi jab setup pehle reset ho (entry_sig
+        # kam se kam ek bar False) aur phir naya signal bane.
+        _sl_block_from = None
+        _sl_fresh_ok = False
+        _prev_exit_count = 0
         # Diagnostics (spec §13): evaluated/generated/rejected + coverage.
         # Kabhi inflate nahi karte - sirf gintee, signal logic untouched.
         self._n_eval = 0
@@ -560,6 +566,8 @@ class BacktestEngine:
                 daily_trades = 0
                 daily_pnl = 0.0
                 kill_switch_on = False
+                _sl_block_from = None
+                _sl_fresh_ok = False
                 last_date = cur_date
                 session_start_idx = i
 
@@ -1012,6 +1020,22 @@ class BacktestEngine:
                         pass
                 has_open = len(entries) > len(exits)
                 can_enter = not has_open and (_unlimited_trades or daily_trades < max_trades_day) and _in_range
+                # ---- POST-SL FRESH SETUP (user demand): SL/trailing exit ke
+                # baad same day dobara entry sirf tab jab setup reset hokar
+                # naya signal bane (entry_sig pehle False, phir True). Sustained
+                # condition par turant re-entry = dohara nuksaan rokna.
+                try:
+                    if len(exits) > _prev_exit_count:
+                        _lx = exits[-1] if exits else {}
+                        if str(_lx.get("reason") or "").lower() in ("stoploss", "trailing_lock") \
+                                and str(_lx.get("date") or "")[:10] == str(cur_date)[:10]:
+                            _sl_block_from = i
+                            _sl_fresh_ok = False
+                        _prev_exit_count = len(exits)
+                    if _sl_block_from is not None and i > _sl_block_from and not entry_sig:
+                        _sl_fresh_ok = True
+                except Exception:
+                    pass
                 # ---- RULEBOOK re-entry policy (16-11-2026) ----
                 # "No Re-entry" / "RE Next Day" = SL (ya TP) ke baad SAME DAY
                 # dobara entry nahi. Pehle ye field sirf UI/saved config me
@@ -1030,7 +1054,11 @@ class BacktestEngine:
                         _lrsn = str(exits[-1].get("reason") or "").lower()
                         _ldate = str(exits[-1].get("date") or "")[:10]
                         if _ldate and _ldate == str(cur_date)[:10]:
-                            if _lrsn in ("stoploss", "trailing_lock") and _same_day_blocked(_pol.get("reentry_on_sl")):
+                            if _lrsn in ("stoploss", "trailing_lock") and _sl_block_from is not None and not _sl_fresh_ok:
+                                # Post-SL fresh-setup rule (hamesha ON): reset
+                                # (entry_sig False) ke bina dobara entry nahi.
+                                can_enter = False
+                            elif _lrsn in ("stoploss", "trailing_lock") and _same_day_blocked(_pol.get("reentry_on_sl")):
                                 can_enter = False
                             elif _lrsn == "target" and _same_day_blocked(_pol.get("reentry_on_tp")):
                                 can_enter = False
@@ -4222,6 +4250,15 @@ class BacktestEngine:
             pnl = (exit_prem * qty - exit_costs["total"]) - entry["total_cost"]
         else:
             pnl = (entry["price"] * entry["quantity"] - entry["costs"]["total"]) - (exit_prem * qty + exit_costs["total"])
+        # TARGET TAGGING SACCHAI: net loss par "target"/"trailing_lock" tag
+        # kabhi mat dikhao (slippage/charges se entry se neeche nikle to wo
+        # target nahi hai) - trigger info trigger field me mehfooz rahegi.
+        _reason_final = reason
+        try:
+            if str(reason or "").lower() in ("target", "trailing_lock") and float(pnl) <= 0:
+                _reason_final = "exit_loss"
+        except Exception:
+            pass
         exit_clock = (
             getattr(self, '_cur_bar_time', '')
             or getattr(self, '_early_exit_time', None)
@@ -4234,10 +4271,10 @@ class BacktestEngine:
             _eopt = ""
         exits.append({
             "date": exit_date, "strike": entry["strike"], "price": round(exit_prem, 2),
-            "quantity": qty, "exit_costs": exit_costs, "reason": reason, "pnl": round(pnl, 2),
-            "time": exit_clock, "trigger": trigger or reason,
+            "quantity": qty, "exit_costs": exit_costs, "reason": _reason_final, "pnl": round(pnl, 2),
+            "time": exit_clock, "trigger": trigger or _reason_final,
             "prem_src": self._prem_source(exit_date, entry.get("strike", 0), _eopt),
-            "exit_status": reason,
+            "exit_status": _reason_final,
             "sl_points": round(float(getattr(self, "_sl_amt", 0) or 0), 2)
             if str(reason).lower() in ("stoploss", "trailing_lock") else 0.0,
             **self._exit_fill_detail(entry, exit_prem, reason),
@@ -4287,6 +4324,12 @@ class BacktestEngine:
         entry_costs = entry["total_cost"] - entry_cash
         # Net PnL = entry_cash (credit + / debit -) + exit_value (reverse legs) - brokerage both sides
         pnl = entry_cash + exit_value - entry_costs - exit_costs_total
+        _reason_final = reason
+        try:
+            if str(reason or "").lower() in ("target", "trailing_lock") and float(pnl) <= 0:
+                _reason_final = "exit_loss"
+        except Exception:
+            pass
         exit_clock = (
             getattr(self, '_cur_bar_time', '')
             or getattr(self, '_early_exit_time', None)
@@ -4295,14 +4338,14 @@ class BacktestEngine:
         exits.append({
             "date": exit_date, "strike": entry["strike"], "price": round(abs(exit_value), 2),
             "quantity": entry["quantity"], "exit_costs": {"total": round(exit_costs_total, 2)},
-            "reason": reason, "pnl": round(pnl, 2), "is_spread": True,
+            "reason": _reason_final, "pnl": round(pnl, 2), "is_spread": True,
             "time": (
                 getattr(self, '_cur_bar_time', '')
                 or getattr(self, '_early_exit_time', None)
                 or getattr(self, '_exit_time', '15:14')
             ),
-            "trigger": trigger or reason, "prem_src": "spread",
-            "exit_status": reason,
+            "trigger": trigger or _reason_final, "prem_src": "spread",
+            "exit_status": _reason_final,
             "sl_points": round(float(getattr(self, "_sl_amt", 0) or 0), 2)
             if str(reason).lower() in ("stoploss", "trailing_lock") else 0.0,
             # exit_value is RUPEES (sum over every leg); trade log needs the

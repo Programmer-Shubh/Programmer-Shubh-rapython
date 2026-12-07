@@ -947,6 +947,13 @@ class TradeModel:
             gross_pnl = (trade["entry_price"] - exit_price) * qty * lot
         pnl = gross_pnl - trade["total_cost"] - exit_costs["total"]
         pnl_pct = (pnl / (trade["entry_price"] * qty * lot)) * 100 if trade["entry_price"] > 0 else 0
+        # TARGET TAGGING SACCHAI: net loss (slippage+charges ke baad) par
+        # "target"/"trailing_lock" tag kabhi mat dikhao.
+        try:
+            if str(exit_status or "").lower() in ("target", "trailing_lock") and float(pnl) <= 0:
+                exit_status = "exit_loss"
+        except Exception:
+            pass
         # LIVE trade ho to REAL broker EXIT bhejo (reverse MARKET order).
         # Fire-and-forget: DB close block nahi hota; fail/log live_exit me.
         try:

@@ -654,12 +654,23 @@ def _validate_result(m: dict, per_symbol: dict, all_trades: list) -> dict:
             _eq = list(m.get("equity_curve", []) or [])
             _base = 1000000.0
             _absolute = bool(_eq) and float(_eq[0] or 0) >= _base * 0.5
-            _vals = [_base] + [float(x or 0) for x in _eq] if not _absolute else [float(x or 0) for x in _eq]
             _pk, _dd = 0.0, 0.0
-            for _v in _vals:
-                _pk = max(_pk, _v)
-                if _pk > 0:
-                    _dd = max(_dd, (_pk - _v) / _pk * 100)
+            if _absolute:
+                # Absolute capital curve: peak-to-trough % seedha.
+                for _v in [float(x or 0) for x in _eq]:
+                    _pk = max(_pk, _v)
+                    if _pk > 0:
+                        _dd = max(_dd, (_pk - _v) / _pk * 100)
+            else:
+                # Cumulative PnL curve (0 se shuru): pehle 1e6 prepend karne
+                # par pehla step hi 100% fake DD ban jata tha (calc=100.24
+                # shown=0.25 mismatch). Sahi: peak-to-trough ₹ / base * 100.
+                _dd_amt = 0.0
+                for _v0 in _eq:
+                    _v = float(_v0 or 0)
+                    _pk = max(_pk, _v)
+                    _dd_amt = max(_dd_amt, _pk - _v)
+                _dd = _dd_amt / _base * 100
             if abs(_dd - float(m.get("max_drawdown", 0) or 0)) <= 0.5:
                 passed.append("drawdown reconcile")
             else:
