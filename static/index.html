@@ -831,6 +831,28 @@
     const _oldA = A; const _oldP = P;
     A = async (u, o) => { try { return await A_retry(u, o); } catch(e){ console.warn('API failed', u, e.message); throw e; } };
     P = async (u, o) => { try { return await A_retry(u, o); } catch(e){ console.warn('API failed', u, e.message); throw e; } };
+    // Shared GET cache (8s TTL + in-flight dedupe): ek hi endpoint ek saath
+    // kai jagah se call hota hai (loadStrats + loadRobotSaved + backfill poll)
+    // - sab alag requests bhejne se Render edge 429 deta tha. Ab ek request,
+    // sab share karte hain. force=true = hamesha fresh.
+    const _sharedGet = {};
+    async function A_shared(u, ttl, force) {
+        const now = Date.now();
+        const c = _sharedGet[u];
+        if (!force && c && (c.p || now - c.ts < (ttl || 8000))) {
+            return c.p ? await c.p : c.v;
+        }
+        const p = A(u);
+        _sharedGet[u] = { ts: now, p };
+        try {
+            const v = await p;
+            _sharedGet[u] = { ts: Date.now(), v };
+            return v;
+        } catch (e) {
+            delete _sharedGet[u];
+            throw e;
+        }
+    }
     // TTL cache helpers (10 min): stale localStorage paint ki "1 second flash then
     // blank" wali problem fix - server fresh/empty render kare ga, purani paint
     // sirf errors/timeouts par dikhegi.
@@ -2861,7 +2883,7 @@ let _lastOpenTrdHTML = null;
             setTimeout(tick,15000);
         })();
     }
-    async function refreshSaved(){try{await loadStrats();}catch(e){}try{await loadRobotSaved();}catch(e){}}
+    async function refreshSaved(){try{await loadStrats(true);}catch(e){}try{await loadRobotSaved(true);}catch(e){}}
     // ---- Stored Option Data Library + async auto-recorder status -------------
     let _lhInited=false;
     function lhInit(){
@@ -3683,7 +3705,7 @@ let _lastOpenTrdHTML = null;
     }catch(e){}}
     try{setTimeout(()=>{ebFillDates();ebUpdateSummary();},300);}catch(e){}
 
-    async function loadStrats(){const cards=document.getElementById('strat-cards');try{try{const _sc=_cachedHtml('stratCardsCache'); if(_sc && cards && !cards.innerHTML.includes('card')) cards.innerHTML=_sc;}catch(e){} const [r,o]=await Promise.all([A('/api/strategies/list'), A('/api/trades/open/fast').catch(()=>({positions:[]}))]);const strats=r.strategies||[];if(r.bt_backfill_queued)watchBtBackfill();if(!strats.length){cards.innerHTML='<p class="text-muted p-3"><div class="text-center p-4"><i class="bi bi-lightbulb" style="font-size:24px;color:#adb5bd"></i><p class="text-muted small mt-2">No strategies yet</p><small class="text-muted">Create your first strategy to get started</small></div></p>';return;}
+    async function loadStrats(force){const cards=document.getElementById('strat-cards');try{try{const _sc=_cachedHtml('stratCardsCache'); if(_sc && cards && !cards.innerHTML.includes('card')) cards.innerHTML=_sc;}catch(e){} const [r,o]=await Promise.all([A_shared('/api/strategies/list',8000,force), A_shared('/api/trades/open/fast',5000,force).catch(()=>({positions:[]}))]);const strats=r.strategies||[];if(r.bt_backfill_queued)watchBtBackfill();if(!strats.length){cards.innerHTML='<p class="text-muted p-3"><div class="text-center p-4"><i class="bi bi-lightbulb" style="font-size:24px;color:#adb5bd"></i><p class="text-muted small mt-2">No strategies yet</p><small class="text-muted">Create your first strategy to get started</small></div></p>';return;}
     // Running status per strategy: count open paper/live trades by strategy_id
     let runMap={};(o.positions||[]).forEach(t=>{const sid=t.strategy_id||0;if(!sid)return;runMap[sid]=runMap[sid]||{paper:0,live:0};if((t.trade_mode||'paper')==='live'&&(t.broker_order_id&&String(t.broker_order_id).trim()))runMap[sid].live++;else runMap[sid].paper++;});
     let h='';strats.forEach(s=>{const indicators=Array.isArray(s.indicators)?s.indicators:[];const indH=indicators.slice(0,3).map(i=>`<span class="badge badge-buy">${i.id||i}</span>`).join('');const rm=_parseJsonField(s.risk_management,{});const _slFmt=(rm,d)=>(rm.daily_stop_loss_pct?rm.daily_stop_loss_pct+'%':((rm.sl_unit==='pt')?((rm.daily_stop_loss||'—')+' pts'):('₹'+(rm[d]||'—'))));const _tpFmt=(rm,d)=>(rm.daily_take_profit_pct?rm.daily_take_profit_pct+'%':((rm.tp_unit==='pt')?((rm.daily_take_profit||'—')+' pts'):('₹'+(rm[d]||'—'))));const _slTxt=_slFmt(rm,'daily_stop_loss');const _tpTxt=_tpFmt(rm,'daily_take_profit');const slH='<div class="mb-2 small"><span class="me-2">SL: <strong>'+_slTxt+'</strong> | TP: <strong>'+_tpTxt+'</strong></span><button class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:11px" onclick="stratEditSltp('+s.id+')" title="Strategy ka SL/TP edit karo - Fyers execution inhi values ko use karega">✏ Edit SL/TP</button></div>';const disclH='<div class="small mb-2" style="color:#8a93a3"><i class="bi bi-info-circle"></i> User-Configured analytical setup — backtest/paper results future live returns ki guarantee nahi hote. Deploy = User Defined.</div>';const disp=s.display_status||s.status||'active';const isExp=(s.expired===true||disp==='expired');const statusCls=isExp?'expired':s.status==='active'?'active':s.status==='draft'?'draft':'paused';const statusLbl=isExp?'expired':(s.status||'active');const run=runMap[s.id]||{paper:0,live:0};const runH=(run.paper?`<span class="badge bg-success ms-1">● PAPER (${run.paper})</span>`:'')+(run.live?`<span class="badge bg-danger ms-1">● LIVE (${run.live})</span>`:'');const btH=savedBtHtml(s);h+=`<div class="col-md-4"><div class="card" style="margin-bottom:12px;${isExp?'opacity:0.65':''}"><div class="card-body"><div style="display:flex;justify-content:space-between;align-items:start;margin-bottom:8px"><h6 class="fw-bold mb-0">${s.name} <span class="badge bg-secondary ms-1">#${s.id}</span><span class="badge bg-light text-dark ms-1" title="Yeh strategy user ne khud configure ki hai - platform koi tip ya recommendation nahi deta">User Configured</span>${s.protected?'<span class="badge bg-info ms-1" title="Default strategy - delete lock on">DEFAULT</span>':''}</h6><span><span class="badge badge-${statusCls}">${statusLbl}</span>${isExp?' <button class="btn btn-sm btn-outline-warning py-0 px-1" style="font-size:11px" onclick="stratRenew('+s.id+',this)" title="Next expiry par renew karke active karo - auto-paper worker dobara trade laga sakta hai">↻ Renew</button>':''}${runH}</span></div><p class="text-muted small mb-2">${s.description||'No description (user-configured)'}</p><div class="mb-2"><span class="badge badge-draft me-1">${s.symbol}</span>${indH}<span class="d-inline-flex align-items-center ms-2" style="gap:3px;font-size:11px">Lots: <button class="btn btn-sm btn-outline-secondary py-0 px-2" onclick="stratLots(${s.id},${Math.max(1,(parseInt((s.legs||[])[0]&&((s.legs||[])[0].lots||1))||1)-1)})">−</button><strong id="st-lots-${s.id}">${Math.max(1,parseInt((s.legs||[])[0]&&((s.legs||[])[0].lots||1))||1)}</strong><button class="btn btn-sm btn-outline-secondary py-0 px-2" onclick="stratLots(${s.id},${(Math.max(1,parseInt(((s.legs||[])[0]||{}).lots)||1))+1})">+</button></span></div><div class="mb-2 text-muted small">${s.start_date||''} → ${s.end_date||''} | ${s.timeframe}</div>${btH}${slH}${disclH}<div style="display:flex;gap:4px;flex-wrap:wrap"><button class="btn btn-sm ${(s.live_enabled?'btn-danger':'btn-outline-secondary')}" id="st-live-${s.id}" onclick="stratLiveToggle(${s.id},${!s.live_enabled})" title="Deploy to Live (User Defined) - platform koi tip nahi deta; real order user ke apne ON/OFF se">${s.live_enabled?'Deploy Live: ON':'Deploy Live: OFF'}</button><button class="btn btn-sm ${s.status==='active'?'btn-success':'btn-outline-secondary'}" onclick="atFromStrat(${s.id},'${s.status}')" title="Deploy to Paper (User Defined) - auto-paper worker isi par user ke config par trade lagata hai">${s.status==='active'?'Deploy Paper: ON':'Deploy Paper: OFF'}</button><button class="btn btn-sm btn-info" onclick="backtestStrat(${s.id},false,this)">Backtest Detail</button> <button class="btn btn-sm btn-success" onclick="backtestFromRobot(${s.id},true,this)" title="Fresh backtest chalao aur result strategy me SAVE karo — card/table/trade history sab update">BT &amp; Save</button> <button class="btn btn-sm btn-outline-secondary" onclick="stratHistory(${s.id},'${(s.name||'').replace(/'/g,'')}')" title="Saved backtest result history - purane saved versions dekho">History</button><button class="btn btn-sm btn-outline-primary" onclick="editStrat(${s.id})" title="Saved strategy edit karo - symbol, SL/TP, lots, indicators badlo">${s.live_enabled?'✏ Edit':'Edit'}</button><button class="btn btn-sm btn-outline-primary" onclick="stratDetail(${s.id},'${s.name||''}')">Paper Detail</button>${s.protected?'':'<button class="btn btn-sm btn-outline-info" onclick="stratSetDefault('+s.id+')" title="Default bana do - delete lock (purge par bachega)">Set Default</button><button class="btn btn-sm btn-outline-danger" onclick="delStrat('+s.id+')">Delete</button>'}</div></div></div></div>`;});cards.innerHTML=h;_setCachedHtml('stratCardsCache',h);}catch(e){if(!cards.innerHTML.includes('card'))cards.innerHTML='<p class="text-muted">Saved strategies load nahi hue: '+((e&&e.message)||e)+'</p><button class="btn btn-sm btn-outline-primary" onclick="loadStrats()">Retry</button>';else console.error(e);}}
@@ -4021,14 +4043,14 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
             document.body.appendChild(m);const mm=new bootstrap.Modal(m);mm.show();m.addEventListener('hidden.bs.modal',()=>m.remove());
         }catch(e){alert('User Log load error: '+e.message);}
     }
-    async function loadRobotSaved(){
+    async function loadRobotSaved(force){
         try{loadApWorker();}catch(e){}
         try{
             // Dono jagah render karo: Dashboard + Trading Center
             const boxes=['dash-robot-saved','tc-robot-saved'].map(id=>document.getElementById(id)).filter(Boolean);
             if(!boxes.length)return;
             try{const _rc=_cachedHtml('robotSavedCache_v2'); if(_rc){boxes.forEach(b=>b.innerHTML=_rc);}}catch(e){}
-            const r=await A('/api/strategies/list');
+            const r=await A_shared('/api/strategies/list',8000,force);
             if(r.bt_backfill_queued)watchBtBackfill();
             // Saari saved strategies dikhni chahiye (pehle sirf robot/naam
             // filter wali aati thi, isliye cards me 3 ON par table me 1 hi
@@ -4254,8 +4276,8 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
                     try{_btnBusy(el,false);}catch(e){}
                     // Result ab DB me saved hai - card/table turant update karo
                     // (pehle refresh tak "No BT yet" dikhta rehta tha).
-                    try{await loadStrats();}catch(e){}
-                    try{await loadRobotSaved();}catch(e){}
+                    try{await loadStrats(true);}catch(e){}
+                    try{await loadRobotSaved(true);}catch(e){}
                     return;
                 }
                 if(r&&r.error&&r.error!=='timeout'){ throw new Error(r.error); }

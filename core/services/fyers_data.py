@@ -38,9 +38,33 @@ class FyersHistoryData:
     # dekhta tha - minute limit cross hone par 429 (aur repeated 429 par din
     # bhar block) milta tha. 1.3s gap = ~46 req/min, dono limits ke andar.
     _MIN_GAP = 1.3
+    # GLOBAL 429 COOLDOWN (shared by every instance/thread): Fyers par lagatar
+    # retry karne se limit badhti hai aur 3 bar cross hone par account DIN
+    # BHAR block ho jata hai. 429 milte hi thodi der Fyers ko chhedna band -
+    # cached/DB data se kaam chalta rahe. Har naye 429 par cooldown double
+    # (max 15 min), safal call par reset.
+    _COOLDOWN_UNTIL = 0.0
+    _COOLDOWN_LEN = 60.0
+    _COOLDOWN_MAX = 900.0
     # v3 data host (the SDK's base URL changed between versions and the old
     # one 404s -> use the documented endpoint directly).
     HISTORY_URL = "https://api-t1.fyers.in/data/history"
+
+    @classmethod
+    def cooldown_remaining(cls) -> float:
+        import time as _t
+        return max(0.0, float(cls._COOLDOWN_UNTIL) - _t.time())
+
+    @classmethod
+    def _trip_cooldown(cls):
+        import time as _t
+        cls._COOLDOWN_UNTIL = _t.time() + float(cls._COOLDOWN_LEN)
+        cls._COOLDOWN_LEN = min(float(cls._COOLDOWN_MAX), float(cls._COOLDOWN_LEN) * 2)
+
+    @classmethod
+    def _reset_cooldown(cls):
+        cls._COOLDOWN_UNTIL = 0.0
+        cls._COOLDOWN_LEN = 60.0
 
     def __init__(self, client_id: str, access_token: str, log_path: str = ""):
         self.client_id = (client_id or "").strip()
@@ -176,6 +200,11 @@ class FyersHistoryData:
                    "cont_flag": "1"}
         import time
         last_err = ""
+        if self.cooldown_remaining() > 0:
+            # Cooldown active: Fyers ko mat chhedo (warna block aur lamba).
+            return {"s": "error", "code": "429",
+                    "message": (f"rate-limit cooldown {int(self.cooldown_remaining())}s - "
+                                "cached/DB data se kaam chalta rahega; thodi der baad retry")}
         for attempt in range(1, max(1, retries) + 1):
             self._throttle()
             resp = self._native_history(payload)
@@ -193,11 +222,18 @@ class FyersHistoryData:
                 except Exception as e:
                     resp = {"s": "error", "message": f"SDK error: {str(e)[:150]}"}
             if resp.get("s") == "ok":
+                self._reset_cooldown()
                 return resp
             code = str(resp.get("code", "") or "")
             if code == "429" or "rate" in str(resp.get("message", "")).lower():
-                time.sleep(1.2 * attempt)  # rate limit -> backoff
-                last_err = "429 rate-limit (backoff)"
+                self._trip_cooldown()
+                # Bada backoff sirf ek baar - global cooldown baaki callers ko
+                # fail-fast kar dega, isliye retry loop chhota rakho.
+                time.sleep(min(20.0, 4.0 * attempt))
+                last_err = (f"429 rate-limit (backoff; cooldown "
+                            f"{int(self.cooldown_remaining())}s)")
+                if attempt >= 2:
+                    break
                 continue
             if code == "411" or "invalid" in str(resp.get("message", "")).lower() and "token" in str(resp.get("message", "")).lower():
                 return {"s": "error", "code": code,
