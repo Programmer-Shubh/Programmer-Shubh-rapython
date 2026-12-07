@@ -777,14 +777,15 @@ def _fetch_live_bars(sym, tf, today, cycle_cache=None):
 def _saved_bt_gate(s, adv=None):
     """Saved Backtest gatekeeper (execution se PEHLE, signal ke baad).
 
-    Gate HAMESHA ON hai (koi default-off nahi): Saved BT hona chahiye aur
-    thresholds pass hone chahiye. Defaults (jab strategy me bt_gate_* na
-    hon): trades >= 5, PF >= 1.0, WinRate >= 50%. Har strategy apne
-    advanced_options me bt_gate_min_trades / bt_gate_profit_factor /
-    bt_gate_win_rate se apni BT quality ke hisab se thresholds set kar
-    sakti hai (purani strategies par calibrated values save hain).
-    Entry/exit rules aur risk guards isse nahi badalte - ye sirf ek
-    execution gatekeeper hai. Returns (ok, reason, summary)."""
+    Gate HAMESHA ON hai, lekin KOI hardcoded default niyam nahi hai:
+    thresholds sirf wahi lagte hain jo SAVED STRATEGY ke advanced_options
+    me save hon (bt_gate_min_trades / bt_gate_profit_factor /
+    bt_gate_win_rate). Purani strategies par unke apne Saved BT se
+    calibrated thresholds pehle se save hain. Jis strategy me thresholds
+    save nahi, wahan sirf itna check hoga ke Saved BT maujood ho
+    (kam se kam 1 trade). Entry/exit rules aur risk guards isse nahi
+    badalte - ye sirf ek execution gatekeeper hai.
+    Returns (ok, reason, summary)."""
     bt = {}
     try:
         from routes.strategies import _bt_summary
@@ -799,42 +800,43 @@ def _saved_bt_gate(s, adv=None):
         return False, f"Saved BT nahi hai ({_summ}) - pehle BT & Save karo", _summ
     adv = adv if isinstance(adv, dict) else {}
 
-    def _thr(_key, _default):
+    def _saved_thr(_key):
+        """Sirf wahi threshold jo SAVED STRATEGY me save ho; na ho to None
+        (koi hardcoded default niyam nahi)."""
         _v = adv.get(_key)
         if _v in (None, ""):
-            return _default
+            return None
         try:
             return float(_v)
         except Exception:
-            return _default
+            return None
 
-    try:
-        _min_tr = int(_thr("bt_gate_min_trades", 5))
-    except Exception:
-        _min_tr = 5
-    _min_tr = max(1, _min_tr)
+    # Min-trades: saved strategy ki setting, warna bas Saved BT hona
+    # chahiye (trades >= 1).
+    _min_tr_f = _saved_thr("bt_gate_min_trades")
+    _min_tr = max(1, int(_min_tr_f)) if _min_tr_f is not None else 1
     if int(trades or 0) < _min_tr:
         return False, f"Saved BT gate FAIL: trades {trades} < {_min_tr} ({_summ})", _summ
-    # PF threshold hamesha ON (default 1.0; strategy-wise adv se override,
-    # infinite PF hamesha pass).
-    if not bt.get("profit_factor_infinite"):
-        _need = _thr("bt_gate_profit_factor", 1.0)
+    # PF threshold: sirf jab saved strategy me save ho (infinite PF pass).
+    _pf_need = _saved_thr("bt_gate_profit_factor")
+    if _pf_need is not None and not bt.get("profit_factor_infinite"):
         _pf = bt.get("profit_factor")
         try:
             _pf_f = float(_pf) if _pf is not None else None
         except Exception:
             _pf_f = None
-        if _pf_f is None or _pf_f < _need:
-            return False, f"Saved BT gate FAIL: PF {_pf} < {_need} ({_summ})", _summ
-    # WinRate threshold hamesha ON (default 50%).
-    _need = _thr("bt_gate_win_rate", 50.0)
-    try:
-        _wr_f = float(bt.get("win_rate") or 0)
-    except Exception:
-        _wr_f = 0.0
-    if _wr_f < _need:
-        return False, (f"Saved BT gate FAIL: WR {bt.get('win_rate')}% "
-                       f"< {_need}% ({_summ})"), _summ
+        if _pf_f is None or _pf_f < _pf_need:
+            return False, f"Saved BT gate FAIL: PF {_pf} < {_pf_need} ({_summ})", _summ
+    # WinRate threshold: sirf jab saved strategy me save ho.
+    _wr_need = _saved_thr("bt_gate_win_rate")
+    if _wr_need is not None:
+        try:
+            _wr_f = float(bt.get("win_rate") or 0)
+        except Exception:
+            _wr_f = 0.0
+        if _wr_f < _wr_need:
+            return False, (f"Saved BT gate FAIL: WR {bt.get('win_rate')}% "
+                           f"< {_wr_need}% ({_summ})"), _summ
     return True, "", _summ
 
 
