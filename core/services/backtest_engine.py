@@ -3730,9 +3730,22 @@ class BacktestEngine:
         if _mk in _memo:
             return _memo[_mk]
         val = None
+        _src = getattr(self, "_scan_src_counts", None)
+        if _src is None:
+            _src = {}
+            self._scan_src_counts = _src
+
+        def _hit(_k):
+            try:
+                _src[_k] = int(_src.get(_k) or 0) + 1
+            except Exception:
+                pass
+
         try:
             val = self._lakehouse_premium(date, strike, option_type,
                                           anchor_exp=anchor_exp)
+            if val and float(val) > 0:
+                _hit("lake")
         except Exception:
             val = None
         if not val:
@@ -3749,17 +3762,23 @@ class BacktestEngine:
                 if _wk_exp and _wk_exp != str(anchor_exp or "")[:10]:
                     val = self._lakehouse_premium(date, strike, option_type,
                                                   anchor_exp=_wk_exp)
+                    if val and float(val) > 0:
+                        _hit("lake_wk")
             except Exception:
                 val = None
         if not val:
             try:
                 val = self._db_premium(date, strike, option_type,
                                        for_exit=(str(side) == "c"))
+                if val and float(val) > 0:
+                    _hit("db")
             except Exception:
                 val = None
         if not val and bool(getattr(self, "_allow_live_premium", False)):
             try:
                 val = self._live_contract_cached(strike, option_type, side)
+                if val and float(val) > 0:
+                    _hit("live")
             except Exception:
                 val = None
         if not val and bool(getattr(self, "_allow_live_premium", False)):
@@ -3785,6 +3804,7 @@ class BacktestEngine:
                             _px2 = {}
                         val = _px2.get(_oc2)
                         if val and float(val) > 0:
+                            _hit("live_cand")
                             break
             except Exception:
                 val = None
@@ -3807,6 +3827,7 @@ class BacktestEngine:
                     _v3 = _row3.get(_opt3)
                     if _v3 and float(_v3) > 0:
                         val = float(_v3)
+                        _hit("chainmap")
                         break
             except Exception:
                 val = None
@@ -3826,6 +3847,8 @@ class BacktestEngine:
                     _oc4 = (float(strike), str(option_type or "").upper())
                     _px4 = _gcl4(self.bt_symbol, [_oc4], "") or {}
                     val = _px4.get(_oc4)
+                    if val and float(val) > 0:
+                        _hit("live_emptyexp")
             except Exception:
                 val = None
         if not val and bool(getattr(self, "_live_signal_scan", False)):
@@ -3846,6 +3869,7 @@ class BacktestEngine:
                      str(option_type or "").upper(), str(date)[:10]])
                 if _rowp and float(_rowp.get("close_price") or 0) > 0:
                     val = float(_rowp["close_price"])
+                    _hit("prevclose_proxy")
             except Exception:
                 val = None
         try:

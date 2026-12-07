@@ -999,6 +999,7 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
 
         _engine_holder = {}
         _scan_entries = []
+        _scan_attempts = []
         _ts = float(timeout_s or _LIVE_TIMEOUT_S)
 
         def _run():
@@ -1029,6 +1030,7 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
                 _orig_single = eng._enter_single
 
                 def _rec_single(_d, _spot, _sym, _leg, _ss, _dt_, _od, _o=_orig_single):
+                    _scan_attempts.append(str(_d)[:10])
                     _r = _o(_d, _spot, _sym, _leg, _ss, _dt_, _od)
                     if _r:
                         _scan_entries.append(_r)
@@ -1041,6 +1043,7 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
                 _orig_spread = eng._enter_spread
 
                 def _rec_spread(_d, _spot, _sym, _legs_, _ss, _dt_, _od, _o=_orig_spread):
+                    _scan_attempts.append(str(_d)[:10])
                     _r = _o(_d, _spot, _sym, _legs_, _ss, _dt_, _od)
                     if _r:
                         _scan_entries.append(_r)
@@ -1234,6 +1237,14 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
                 _why.append(f"scan_entries_total={len(_scan_entries)}")
             if _se_today:
                 _why.append(f"first_today={_se_today[0].get('date')} {_se_today[0].get('time')}")
+            _att_today = [d for d in _scan_attempts if d == today]
+            _why.append(f"entry_attempts_today={len(_att_today)}")
+        except Exception:
+            pass
+        try:
+            _src_c = getattr(_engine_holder.get("eng"), "_scan_src_counts", {}) or {}
+            if _src_c:
+                _why.append("src=" + ",".join(f"{k}:{v}" for k, v in sorted(_src_c.items())))
         except Exception:
             pass
         return None, (f"no {_tf0} signal right now"
