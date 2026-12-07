@@ -3690,6 +3690,27 @@ class BacktestEngine:
         cache[key] = val
         return val
 
+    def _nearest_weekly_expiry(self, date):
+        """Nearest weekly expiry STRICTLY after bar-date + 2 days.
+        2-DAY ROLL rule: expiry bar-date ke 2 din ke andar ho to usse
+        agla weekly lo (kabhi expiry ke kareeb ka contract nahi).
+        NSE Tue / BSE (SENSEX/BANKEX) Thu. Calendar-based hai - saved
+        leg ki monthly date (e.g. 29th) demand nahi karta; scan pricing
+        ke liye auto-select hota hai jab monthly par print na mile."""
+        try:
+            import datetime as _dtw
+            _d = _dtw.datetime.strptime(str(date or "")[:10], "%Y-%m-%d").date()
+        except Exception:
+            return ""
+        _sym = str(getattr(self, "bt_symbol", "") or "").upper().replace(" ", "")
+        _wd = 3 if _sym in ("SENSEX", "BANKEX") else 1
+        _exp = _d + _dtw.timedelta(days=1)
+        while _exp.weekday() != _wd:
+            _exp += _dtw.timedelta(days=1)
+        while (_exp - _d).days <= 2:
+            _exp += _dtw.timedelta(days=7)
+        return _exp.strftime("%Y-%m-%d")
+
     def _scan_premium(self, date, strike, option_type, side="e", anchor_exp=None):
         """Live signal-SCAN pricing (paper worker): real prints only, but
         memoized per (date, strike, opt, side) for the whole engine run.
@@ -3721,8 +3742,10 @@ class BacktestEngine:
             # weekly anchor try karo - jo expiry par asli print ho, wahi
             # chuno; koi default/hardcoded expiry demand nahi.
             try:
-                from core.services.symbol_resolver import order_expiry as _oe_wk
-                _wk_exp = str(_oe_wk(self.bt_symbol, "weekly") or "")[:10]
+                # Calendar nearest-weekly (2-day roll ke saath) - order_expiry
+                # FINNIFTY ko monthly-only maanta hai isliye wahan se weekly
+                # nahi milta tha; yeh helper hamesha asal weekly deta hai.
+                _wk_exp = str(self._nearest_weekly_expiry(date) or "")[:10]
                 if _wk_exp and _wk_exp != str(anchor_exp or "")[:10]:
                     val = self._lakehouse_premium(date, strike, option_type,
                                                   anchor_exp=_wk_exp)
@@ -3740,18 +3763,29 @@ class BacktestEngine:
             except Exception:
                 val = None
         if not val and bool(getattr(self, "_allow_live_premium", False)):
-            # Expiry mismatch fix: bt_expiry (leg ki monthly date, e.g. 29th)
-            # par live chain miss hota hai jab NSE proxy chain me sirf
-            # nearest WEEKLY expiry (e.g. 8th) ho. Scan ke liye nearest
-            # real expiry par ek baar try karo (chain map cache hai, sasta).
+            # EXPIRY AUTO-SELECT (live): bt_expiry (monthly 29th) par miss
+            # ho to demand mat karo - nearest available expiry auto lo:
+            # weekly (2-day roll ke saath) pehle, phir engine calendar
+            # expiry. Jo expiry par asli LTP mile, wahi scan ke liye use
+            # karo (asli order pricing _execute_legs exact contract par).
             try:
-                _exp2 = str(self._expiry_for_date(str(date)[:10]) or "")[:10]
                 _exp1 = str(getattr(self, "bt_expiry", "") or "")[:10]
-                if _exp2 and _exp2 != _exp1:
+                _cands = []
+                for _cx in (str(self._nearest_weekly_expiry(date) or "")[:10],
+                            str(self._expiry_for_date(str(date)[:10]) or "")[:10]):
+                    if _cx and _cx != _exp1 and _cx not in _cands:
+                        _cands.append(_cx)
+                if _cands:
                     from core.services.contract_pricer import get_contract_ltps as _gcl2
                     _oc2 = (float(strike), str(option_type or "").upper())
-                    _px2 = _gcl2(self.bt_symbol, [_oc2], _exp2) or {}
-                    val = _px2.get(_oc2)
+                    for _exp2 in _cands:
+                        try:
+                            _px2 = _gcl2(self.bt_symbol, [_oc2], _exp2) or {}
+                        except Exception:
+                            _px2 = {}
+                        val = _px2.get(_oc2)
+                        if val and float(val) > 0:
+                            break
             except Exception:
                 val = None
         if not val and bool(getattr(self, "_allow_live_premium", False)):

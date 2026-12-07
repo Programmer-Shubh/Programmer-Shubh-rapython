@@ -236,7 +236,9 @@ def test_scan_premium_nearest_expiry_fallback(monkeypatch):
 
     monkeypatch.setattr(cp, "get_contract_ltps", fake_gcl)
     assert eng._entry_premium("2026-12-07", 28623, 28600, "CE") == 609.7
-    assert seen["expiry"] == "2026-12-08", seen
+    # Weekly candidate pehle try hota hai, 2-day roll ke saath: bar-date
+    # 07-Dec (Mon) par Tue 08-Dec 2 din ke andar hai -> skip -> 15-Dec.
+    assert seen["expiry"] == "2026-12-15", seen
 
 
 def test_scan_premium_chain_map_fallback(monkeypatch):
@@ -256,6 +258,8 @@ def test_scan_premium_chain_map_fallback(monkeypatch):
     eng._db_premium = lambda *a, **k: None
     eng._live_contract_cached = lambda *a, **k: None
     eng._expiry_for_date = lambda d: "2026-12-29"   # monthly == bt_expiry
+    import core.services.contract_pricer as cp
+    monkeypatch.setattr(cp, "get_contract_ltps", lambda *a, **k: {})
     monkeypatch.setattr(fd, "fetch_nse_option_chain",
                         lambda sym: {"2026-12-08": {28600.0: {"CE": 609.7,
                                                                "PE": 402.0}}})
@@ -265,10 +269,9 @@ def test_scan_premium_chain_map_fallback(monkeypatch):
 
 def test_scan_premium_auto_selects_weekly_expiry(monkeypatch):
     """Expiry auto-select: saved monthly expiry (29th) par recorded print
-    na mile to scan nearest WEEKLY expiry (8th, jiske contracts recorder
-    ne record kiye) par asli print uthaye - koi hardcoded expiry demand
+    na mile to scan nearest WEEKLY expiry (2-day roll ke baad wala bada
+    weekly, 15th) par asli print uthaye - koi hardcoded expiry demand
     nahi."""
-    import core.services.symbol_resolver as sr
     from core.services.backtest_engine import BacktestEngine
     eng = BacktestEngine(is_live=False)
     eng._skip_db = True
@@ -281,10 +284,26 @@ def test_scan_premium_auto_selects_weekly_expiry(monkeypatch):
 
     def fake_lake(date, strike, option_type, anchor_exp=None):
         seen.append(anchor_exp)
-        return 555.0 if anchor_exp == "2026-12-08" else None
+        return 555.0 if anchor_exp == "2026-12-15" else None
 
     eng._lakehouse_premium = fake_lake
     eng._db_premium = lambda *a, **k: None
-    monkeypatch.setattr(sr, "order_expiry", lambda sym, kind="weekly": "2026-12-08")
+    eng._live_contract_cached = lambda *a, **k: None
     assert eng._entry_premium("2026-12-07", 28623, 28600, "CE") == 555.0
-    assert seen[0] is None and "2026-12-08" in seen, seen
+    assert seen[0] is None and "2026-12-15" in seen, seen
+
+
+def test_nearest_weekly_expiry_two_day_roll():
+    """2-day roll: expiry bar-date ke 2 din ke andar ho to next weekly."""
+    from core.services.backtest_engine import BacktestEngine
+    eng = BacktestEngine(is_live=False)
+    eng.bt_symbol = "FINNIFTY"
+    # Mon 07-Dec: Tue 08-Dec ek din door -> roll -> 15-Dec
+    assert eng._nearest_weekly_expiry("2026-12-07") == "2026-12-15"
+    # Sat 05-Dec: Tue 08-Dec teen din door -> wahi
+    assert eng._nearest_weekly_expiry("2026-12-05") == "2026-12-08"
+    # SENSEX (Thu): Mon 07-Dec -> Thu 10-Dec (3 din door) wahi
+    eng.bt_symbol = "SENSEX"
+    assert eng._nearest_weekly_expiry("2026-12-07") == "2026-12-10"
+    # Tue 08-Dec: Thu 10-Dec do din door -> roll -> 17-Dec
+    assert eng._nearest_weekly_expiry("2026-12-08") == "2026-12-17"
