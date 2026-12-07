@@ -30,7 +30,7 @@ def _setup(monkeypatch, bars_holder, calls):
     monkeypatch.setattr(ap, "_ap_log", lambda *a, **k: None)
     monkeypatch.setattr(ap, "_persist_worker_state", lambda: None)
 
-    def fake_place(sid, signal_check=None, timeframe=None):
+    def fake_place(sid, signal_check=None, timeframe=None, **k):
         calls.append((sid, timeframe))
         return {"placed": [], "notes": ["no signal"]}
 
@@ -77,20 +77,21 @@ def test_no_builder_bars_falls_back_to_evaluate(monkeypatch):
 
 
 def test_timeout_bar_not_marked_retries_next_pass(monkeypatch):
-    """5s timeout par bar 'evaluated' mark NAHI hota - agle wake par
+    """Timeout par bar 'evaluated' mark NAHI hota - agle wake par
     wahi bar dobara try hota hai (cold fetch warm ho gaya hoga)."""
     import time as _t
     import core.services.auto_paper as ap
     calls = []
     holder = {"bars": [_bar("09:20")]}
 
-    def slow_place(sid, signal_check=None, timeframe=None):
+    def slow_place(sid, signal_check=None, timeframe=None, **k):
         calls.append(sid)
         _t.sleep(6)
         return {"placed": [], "notes": ["late"]}
 
     ap2 = _setup(monkeypatch, holder, [])
     monkeypatch.setattr(ap2, "place_for_strategy", slow_place)
+    monkeypatch.setattr(ap, "_LIVE_TIMEOUT_S", 0.5)
     try:
         ap.live_signal_pass()
         assert ap._LIVE_EVAL_BAR.get((SID, "5m")) is None

@@ -1,0 +1,170 @@
+"""Live worker fixes (07-12-2026):
+
+1. Timeout bottleneck: per-strategy live timeout 5s -> 15s safety-net;
+   bars per-cycle cache - ek (symbol, tf) ek pass me sirf ek baar fetch,
+   chahe us symbol par kitni bhi strategies hon (NIFTY 3x, SENSEX 2x).
+2. Saved BT gate: intraday signal confirmed hone ke BAAD Saved BT check -
+   bina saved BT (ya strategy-wise bt_gate_* thresholds fail) par order
+   NAHI lagta; pass par User Log note me mode (paper/live) saaf dikhta hai.
+   Entry/exit rules aur risk guards bilkul nahi badle.
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("DB_PATH", os.path.join("data", "ratrade.db"))
+
+
+def test_live_timeout_is_15s():
+    import core.services.auto_paper as ap
+    assert ap._LIVE_TIMEOUT_S == 15.0
+
+
+def test_cycle_cache_fetches_symbol_once(monkeypatch):
+    import core.services.auto_paper as ap
+    calls = {"n": 0}
+
+    def fake_uncached(sym, tf, today):
+        calls["n"] += 1
+        return [{"trade_date": "2026-12-07", "bar_time": "09:20",
+                 "close_price": 26005}]
+
+    monkeypatch.setattr(ap, "_fetch_live_bars_uncached", fake_uncached)
+    cache = {}
+    b1 = ap._fetch_live_bars("NIFTY", "5m", "2026-12-07", cache)
+    b2 = ap._fetch_live_bars("NIFTY", "5m", "2026-12-07", cache)
+    b3 = ap._fetch_live_bars("NIFTY", "5m", "2026-12-07", cache)
+    assert calls["n"] == 1, calls                     # 3 strategies, 1 fetch
+    assert b1 == b2 == b3
+    # Copy isolation: ek caller ka mutation dusre ko na mile
+    b1[0]["close_price"] = -1
+    b4 = ap._fetch_live_bars("NIFTY", "5m", "2026-12-07", cache)
+    assert b4[0]["close_price"] == 26005
+    # Dusra symbol alag fetch
+    ap._fetch_live_bars("SENSEX", "5m", "2026-12-07", cache)
+    assert calls["n"] == 2
+    # Bina cache (manual/daily path) har baar fetch - purana behavior
+    ap._fetch_live_bars("NIFTY", "5m", "2026-12-07", None)
+    assert calls["n"] == 3
+
+
+def _row(bt_metrics=None, adv=None):
+    r = {"id": 999002, "name": "t-gate", "symbol": "NIFTY",
+         "advanced_options": json.dumps(adv or {}),
+         "last_backtest_at": "2026-12-07 09:00" if bt_metrics else None}
+    if bt_metrics is not None:
+        r["last_backtest"] = json.dumps(
+            {"run_id": "bt-gate-test", "metrics": bt_metrics})
+    return r
+
+
+def test_bt_gate_defaults_and_thresholds():
+    import core.services.auto_paper as ap
+    m = {"total_trades": 25, "win_rate": 4.0, "net_pnl": -100.0,
+         "profit_factor": 0.21}
+    # No BT -> fail
+    ok, why, _ = ap._saved_bt_gate(_row(None), {})
+    assert ok is False and "Saved BT nahi hai" in why, why
+    # 0-trade BT -> fail (default min 1)
+    ok, why, _ = ap._saved_bt_gate(_row(dict(m, total_trades=0)), {})
+    assert ok is False, why
+    # BT present, koi threshold nahi -> pass (purana behavior barkarar)
+    ok, why, summ = ap._saved_bt_gate(_row(m), {})
+    assert ok is True and "25 trades" in summ, (why, summ)
+    # Strategy-wise PF threshold fail
+    ok, why, _ = ap._saved_bt_gate(_row(m), {"bt_gate_profit_factor": 1.0})
+    assert ok is False and "PF" in why, why
+    # Strategy-wise WR threshold fail / pass boundary
+    ok, why, _ = ap._saved_bt_gate(_row(m), {"bt_gate_win_rate": 50})
+    assert ok is False and "WR" in why, why
+    ok, _, _ = ap._saved_bt_gate(_row(m), {"bt_gate_win_rate": 4})
+    assert ok is True
+    # Infinite PF hamesha PF threshold pass
+    ok, _, _ = ap._saved_bt_gate(
+        _row(dict(m, profit_factor_infinite=True)),
+        {"bt_gate_profit_factor": 2.0})
+    assert ok is True
+    # Min-trades threshold
+    ok, why, _ = ap._saved_bt_gate(_row(dict(m, total_trades=3)),
+                                   {"bt_gate_min_trades": 5})
+    assert ok is False and "trades 3 < 5" in why, why
+
+
+def _mk(db, name, bt_json=None):
+    db.execute("DELETE FROM strategies WHERE name=?", [name])
+    db.execute(
+        "INSERT INTO strategies (user_id, name, symbol, timeframe, legs,"
+        " advanced_options, risk_management, status, last_backtest)"
+        " VALUES (1,?,'NIFTY','5m',?,'{\"timeframe\": \"5m\"}',?,'active',?)",
+        [name,
+         json.dumps([{"option_type": "CE", "transaction": "buy", "lots": 1}]),
+         json.dumps({"daily_stop_loss": 50, "daily_take_profit": 80,
+                     "sl_unit": "pt", "tp_unit": "pt",
+                     "max_trades_per_day": 5}),
+         bt_json])
+    return int(db.fetch_one("SELECT id FROM strategies WHERE name=?",
+                            [name])["id"])
+
+
+def _gate_setup(monkeypatch):
+    import core.services.auto_paper as ap
+    import core.services.sl_monitor as slm
+    monkeypatch.setattr(slm, "entry_open_ist", lambda: True)
+    monkeypatch.setattr(ap, "_ENTRY_WINDOW_PASS", True, raising=False)
+    legs = [{"option_type": "CE", "transaction": "buy", "lots": 1}]
+
+    def fake_signal(sid, s, today, need_more_than=0, timeframe=None,
+                    timeout_s=None, cycle_cache=None):
+        return legs, "1 leg(s) fired on 5m (signal T-close 09:20)", 26000, 100.0
+
+    monkeypatch.setattr(ap, "_intraday_signal", fake_signal)
+    called = {"n": 0}
+
+    def fake_exec(s, use_legs, db, tm, today, signal_strike=None,
+                  signal_price=0.0):
+        called["n"] += 1
+        return [{"trade_id": 4242, "mode": "paper", "entry": 100.0}], []
+
+    monkeypatch.setattr(ap, "_execute_legs", fake_exec)
+    return ap, called
+
+
+def test_no_saved_bt_blocks_execution(monkeypatch):
+    from core.models.database import Database
+    db = Database.get_instance()
+    name = f"t-btgate-{os.urandom(4).hex()}"
+    sid = _mk(db, name, bt_json=None)
+    ap, called = _gate_setup(monkeypatch)
+    try:
+        out = ap.place_for_strategy(sid, signal_check="intraday",
+                                    timeframe="5m")
+        assert out.get("placed") == [], out
+        assert called["n"] == 0, called
+        notes = " ".join(out.get("notes") or [])
+        assert "Saved BT gate FAIL" in notes, notes
+        assert "indicator confirmed" in notes, notes
+    finally:
+        db.execute("DELETE FROM paper_trades WHERE strategy_id=?", [sid])
+        db.execute("DELETE FROM strategies WHERE id=?", [sid])
+
+
+def test_saved_bt_passes_and_logs_paper_mode(monkeypatch):
+    from core.models.database import Database
+    db = Database.get_instance()
+    name = f"t-btgate-{os.urandom(4).hex()}"
+    bt = json.dumps({"run_id": "bt-ok", "metrics": {
+        "total_trades": 8, "win_rate": 60.0, "net_pnl": 1000.0,
+        "profit_factor": 2.0}})
+    sid = _mk(db, name, bt_json=bt)
+    ap, called = _gate_setup(monkeypatch)
+    try:
+        out = ap.place_for_strategy(sid, signal_check="intraday",
+                                    timeframe="5m")
+        assert called["n"] == 1, called
+        assert len(out.get("placed") or []) == 1, out
+        notes = " ".join(out.get("notes") or [])
+        assert "gate PASS" in notes and "mode=paper" in notes, notes
+    finally:
+        db.execute("DELETE FROM paper_trades WHERE strategy_id=?", [sid])
+        db.execute("DELETE FROM strategies WHERE id=?", [sid])

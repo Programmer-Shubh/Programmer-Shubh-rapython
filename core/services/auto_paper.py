@@ -670,7 +670,12 @@ def _roll_legs_for_engine(legs, sym, today):
     return _legs
 
 
-_LIVE_TIMEOUT_S = 5.0
+# Per-strategy live evaluation timeout. 5s bahut kam tha: har strategy apna
+# bars-fetch + engine-run dobara karti thi, isliye market hours me SAB
+# strategies "strategy timeout 5s - skipped" ho jati thin (0 trades).
+# 15s safety-net hai; asal speed per-cycle bars cache + parallel symbol
+# prefetch se aati hai (ek symbol ek baar fetch, sab strategies share).
+_LIVE_TIMEOUT_S = 15.0
 _LIVE_MAX_BARS = 100
 # Per-(strategy, timeframe) ka sabse naya EVALUATED closed bar. Live-worker
 # har 60s uthta hai; purana gate sirf bar-close ke 1-45s window me khulta tha,
@@ -693,6 +698,129 @@ def _live_latest_bar(symbol, tf):
     except Exception:
         pass
     return ""
+
+
+def _fetch_live_bars_uncached(sym, tf, today):
+    """Bars fetch exactly as _intraday_signal pehle karti thi:
+    WS builder pehle (fast), phir 60s intra-cache, phir persisted store,
+    aakhir me scanner REST. Order/status bilkul same - sirf ek jagah."""
+    bars = []
+    try:
+        from core.services.live_candle_builder import get_bars as _live_bars
+        bars = _live_bars(sym, tf)
+    except Exception:
+        bars = []
+    if bars and len(bars) >= 25:
+        return bars
+    _ick = (sym, tf)
+    _ic = _INTRA_CACHE.get(_ick)
+    if _ic and time.time() - _ic[0] < _INTRA_TTL and len(_ic[1] or []) >= 25:
+        return list(_ic[1])
+    # PERSISTED 5m STORE FIRST (spec §Persistent 1-Month Store):
+    # cached REAL 5m bars survive WS outage/provider 429.
+    try:
+        import datetime as _dtb
+        _endb = _dtb.datetime.strptime(today, "%Y-%m-%d").date()
+        _ist_today = (_dtb.datetime.utcnow() + _dtb.timedelta(hours=5, minutes=30)).date()
+        if _endb == _ist_today:
+            _startb = (_endb - _dtb.timedelta(days=10)).strftime("%Y-%m-%d")
+            from core.services.intraday_cache import get_cached_bars as _cached_bars
+            bars = _cached_bars(sym, tf, _startb, today) or []
+    except Exception:
+        bars = []
+    if not bars or len(bars) < 25:
+        from core.services.scanner import OptionScanner
+        bars = OptionScanner()._fetch_intraday_bars(sym, tf) or []
+    # NEVER cache an empty result in the 60s intra-cache: one provider
+    # failure used to make every strategy report "no fresh bars" for 60s.
+    if bars and len(bars) >= 25:
+        try:
+            _INTRA_CACHE[_ick] = (time.time(), bars)
+            if len(_INTRA_CACHE) > 20:
+                _INTRA_CACHE.pop(next(iter(_INTRA_CACHE)))
+        except Exception:
+            pass
+    return bars or []
+
+
+def _fetch_live_bars(sym, tf, today, cycle_cache=None):
+    """Per-cycle deduped bars: ek hi (symbol, timeframe) is worker pass me
+    sirf EK baar fetch hoga - NIFTY ki 3 strategies teenon wahi bars use
+    karengi. Har caller ko dict-copies milti hain (engine mutation se
+    dusri strategies ke bars kharab nahi honge). Cache na ho to seedha
+    uncached fetch (manual/daily path bilkul pehle jaisa)."""
+    if cycle_cache is None:
+        return _fetch_live_bars_uncached(sym, tf, today)
+    _key = ("bars", sym, tf)
+    with _LOCK:
+        if _key in cycle_cache:
+            return [dict(b) for b in (cycle_cache.get(_key) or [])]
+        _locks = cycle_cache.setdefault("locks", {})
+        _lk = _locks.setdefault(_key, threading.Lock())
+    _got = _lk.acquire(timeout=8)
+    try:
+        with _LOCK:
+            if _key in cycle_cache:
+                return [dict(b) for b in (cycle_cache.get(_key) or [])]
+        _bars = _fetch_live_bars_uncached(sym, tf, today)
+        with _LOCK:
+            cycle_cache[_key] = [dict(b) for b in (_bars or [])]
+        return [dict(b) for b in (_bars or [])]
+    finally:
+        if _got:
+            try:
+                _lk.release()
+            except Exception:
+                pass
+
+
+def _saved_bt_gate(s, adv=None):
+    """Saved Backtest gatekeeper (execution se PEHLE, signal ke baad).
+
+    Rule: strategy ka Saved BT hona chahiye; thresholds sirf tab lagte hain
+    jab strategy ke advanced_options me explicitly diye hon
+    (bt_gate_min_trades / bt_gate_profit_factor / bt_gate_win_rate).
+    Default sirf 'trades >= 1' hai taaki purana entry/exit behavior na
+    badle - PF/WR thresholds user khud strategy-wise set kar sakta hai.
+    Returns (ok, reason, summary)."""
+    bt = {}
+    try:
+        from routes.strategies import _bt_summary
+        bt = _bt_summary(s) or {}
+    except Exception:
+        bt = {}
+    trades = bt.get("trades")
+    _pf_txt = "inf" if bt.get("profit_factor_infinite") else bt.get("profit_factor")
+    _summ = (f"Saved BT: {trades if trades is not None else 'none'} trades, "
+             f"PF {_pf_txt}, WR {bt.get('win_rate') or 0}%, stored {bt.get('stored_at') or '-'}")
+    if trades is None:
+        return False, f"Saved BT nahi hai ({_summ}) - pehle BT & Save karo", _summ
+    adv = adv if isinstance(adv, dict) else {}
+    try:
+        _min_tr = int(adv.get("bt_gate_min_trades") or 1)
+    except Exception:
+        _min_tr = 1
+    if int(trades or 0) < max(1, _min_tr):
+        return False, f"Saved BT gate FAIL: trades {trades} < {max(1, _min_tr)} ({_summ})", _summ
+    _pf_min = adv.get("bt_gate_profit_factor")
+    if _pf_min not in (None, "") and not bt.get("profit_factor_infinite"):
+        try:
+            _need = float(_pf_min)
+            _pf = bt.get("profit_factor")
+            if _pf is None or float(_pf) < _need:
+                return False, f"Saved BT gate FAIL: PF {_pf} < {_need} ({_summ})", _summ
+        except Exception:
+            pass
+    _wr_min = adv.get("bt_gate_win_rate")
+    if _wr_min not in (None, ""):
+        try:
+            _need = float(_wr_min)
+            if float(bt.get("win_rate") or 0) < _need:
+                return False, (f"Saved BT gate FAIL: WR {bt.get('win_rate')}% "
+                               f"< {_need}% ({_summ})"), _summ
+        except Exception:
+            pass
+    return True, "", _summ
 
 
 def _ensure_option_subscriptions(sym, nearby=2):
@@ -746,7 +874,7 @@ def _ensure_option_subscriptions(sym, nearby=2):
         pass
 
 
-def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=None):
+def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=None, cycle_cache=None):
     """Live bar signal check on the strategy's OWN timeframe (5m/15m/1h):
     runs the strategy's own indicators on fresh intraday bars and returns the
     legs that fired TODAY. NEVER falls back to a hardcoded 15m.
@@ -757,7 +885,16 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
         if not sym:
             return None, "no symbol", None, 0.0
         # Pre-subscribe ATM + nearby OTM on fyers_ws + REST fallback later.
-        _ensure_option_subscriptions(sym, nearby=2)
+        # Per-cycle dedupe: ek hi symbol is pass me ek baar subscribe-check.
+        if cycle_cache is not None and ("subs", sym) in cycle_cache:
+            pass
+        else:
+            _ensure_option_subscriptions(sym, nearby=2)
+            if cycle_cache is not None:
+                try:
+                    cycle_cache[("subs", sym)] = True
+                except Exception:
+                    pass
         # Config PEHLE parse karo (neeche cache-timeframe ko chahiye) - pehle
         # `adv` neeche define tha par upar use ho raha tha = NameError, har
         # cold call par live worker dead ("no fresh bars" milta tha).
@@ -779,46 +916,10 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
             # from the caller / saved config — NO hardcoded 15m fallback.
             from utils.helpers import resolve_timeframe as _rtf
             _tf0 = _rtf(timeframe or _adv0, s.get("timeframe"))
-            _ick = (sym, _tf0)
-            # LIVE WS bars first: real fyers_ws 5m/15m candles built on every
-            # tick (market hours). Fall back to provider bars only if too few.
-            bars = []
-            try:
-                from core.services.live_candle_builder import get_bars as _live_bars
-                bars = _live_bars(sym, _tf0)
-            except Exception:
-                bars = []
-            if len(bars) < 25:
-                _ic = _INTRA_CACHE.get(_ick)
-                if _ic and time.time() - _ic[0] < _INTRA_TTL and len(_ic[1] or []) >= 25:
-                    bars = _ic[1]
-                else:
-                    # PERSISTED 5m STORE FIRST (spec §Persistent 1-Month Store):
-                    # cached REAL 5m bars survive WS outage/provider 429 —
-                    # earlier all strategies skipped with "no fresh bars"
-                    # because only WS + Yahoo (3x10s) were tried.
-                    try:
-                        import datetime as _dtb
-                        _endb = _dtb.datetime.strptime(today, "%Y-%m-%d").date()
-                        _ist_today = (_dtb.datetime.utcnow() + _dtb.timedelta(hours=5, minutes=30)).date()
-                        if _endb == _ist_today:
-                            _startb = (_endb - _dtb.timedelta(days=10)).strftime("%Y-%m-%d")
-                            from core.services.intraday_cache import get_cached_bars as _cached_bars
-                            bars = _cached_bars(sym, _tf0, _startb, today) or []
-                    except Exception:
-                        bars = []
-                    if len(bars) < 25:
-                        from core.services.scanner import OptionScanner
-                        bars = OptionScanner()._fetch_intraday_bars(sym, _tf0) or []
-                    # NEVER cache an empty result: one provider failure used
-                    # to make every strategy report "no fresh bars" for 60s.
-                    if len(bars) >= 25:
-                        try:
-                            _INTRA_CACHE[_ick] = (time.time(), bars)
-                            if len(_INTRA_CACHE) > 20:
-                                _INTRA_CACHE.pop(next(iter(_INTRA_CACHE)))
-                        except Exception:
-                            pass
+            # LIVE WS bars first (builder), per-cycle cache: is pass me ye
+            # (symbol, tf) sirf EK baar fetch hoga, baaki strategies share
+            # karengi (pehle NIFTY 3x, SENSEX 2x alag fetch = har cycle >5s).
+            bars = _fetch_live_bars(sym, _tf0, today, cycle_cache)
         except Exception:
             bars = []
         if not bars or len(bars) < 25:
@@ -896,9 +997,10 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
             # `entry_time_window` — that produced eval + no `_today_tl`.
             eng._ignore_entry_time_window = True
             # NEXT-CANDLE execution + real deadline (spec): signal on closed
-            # bar T, fill on T+1 open. STRICT per-strategy timeout: 5s for
-            # live intraday. One slow strategy cannot stall the worker loop
-            # or saturate API/DB. No 121s engine-run hangs.
+            # bar T, fill on T+1 open. STRICT per-strategy timeout (15s
+            # safety-net; bars per-cycle cache se aate hain isliye asal
+            # cycle isse bahut kam hai). One slow strategy cannot stall the
+            # worker loop or saturate API/DB. No 121s engine-run hangs.
             eng._deadline = time.time() + max(0.5, _ts - 0.5)
             try:
                 eng.bt_expiry = str((adv or {}).get("expiry_date") or "")
@@ -1251,7 +1353,8 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                                    [_js5.dumps(_aad5), res["trade_id"]])
                 except Exception:
                     pass
-                placed.append({"strategy": s.get("name"), "trade_id": res["trade_id"],
+                placed.append({"strategy": s.get("name"), "mode": "paper",
+                               "trade_id": res["trade_id"],
                                "entry": res.get("entry_price"),
                                "rolled_to": res.get("rolled_to", ""),
                                "strike_snapped": res.get("strike_snapped") or None})
@@ -1342,7 +1445,7 @@ def _entry_window_ok_for(adv: dict, note_out: list, _now=None):
         return True, ""  # fail-open (manual button par koi rok nahi)
 
 
-def place_for_strategy(sid, signal_check="daily", timeframe=None):
+def place_for_strategy(sid, signal_check="daily", timeframe=None, cycle_cache=None):
     """Place paper trades for ONE strategy now (used by worker + save hook).
     signal_check: 'daily' (backtest gate), 'intraday' (live bar gate on the
     strategy's OWN timeframe — 5m/15m/etc), 'done' (caller already gated).
@@ -1447,6 +1550,7 @@ def place_for_strategy(sid, signal_check="daily", timeframe=None):
         # Signal gate: 'daily' runs the backtest gate, 'intraday' runs the
         # live-15m gate (only fired legs), 'done' skips (caller gated).
         use_legs = legs
+        _bt_summ = ""
         # Fail-CLOSED: gate me exception aaye to SKIP (place kabhi nahi).
         # Pehle `except: pass` tha - gate crash hone par bina signal entry
         # lag jati thi (andha trade). Ab crash = skip + wajah.
@@ -1464,12 +1568,25 @@ def place_for_strategy(sid, signal_check="daily", timeframe=None):
         elif signal_check == "intraday":
             try:
                 _fired, _why, _sig_strike, _sig_price = _norm4(_intraday_signal(
-                    sid, s, today, need_more_than=_norm_need_more_than(-1), timeframe=timeframe))
+                    sid, s, today, need_more_than=_norm_need_more_than(-1), timeframe=timeframe,
+                    cycle_cache=cycle_cache))
             except Exception as _ge:
                 return {"placed": placed,
                         "notes": [f"{s.get('name')}: live signal-check crash - skipped ({str(_ge)[:80]})"]}
             if not _fired:
                 return {"placed": placed, "notes": [f"{s.get('name')}: {_why} - skipped"]}
+            # CHART INDICATOR CONFIRMATION ho gaya (`_intraday_signal` sirf
+            # closed bars par strategy ke apne indicators engine se chala
+            # kar fired legs deta hai - leg side alignment engine ke andar).
+            # Uske baad SAVED BT GATE: bina saved backtest (ya strategy-wise
+            # bt_gate_* thresholds fail) par order NAHI lagega. Entry/exit
+            # rules aur risk guards bilkul nahi badle - ye sirf ek
+            # gatekeeper hai, fail par saaf wajah log me jayegi.
+            _bt_ok, _bt_why, _bt_summ = _saved_bt_gate(s, adv0)
+            if not _bt_ok:
+                return {"placed": placed,
+                        "notes": [f"{s.get('name')}: indicator confirmed [{_why}] par "
+                                  f"Saved BT gate FAIL - skipped ({_bt_why})"]}
             use_legs = _fired
         # Multi-leg spread: signal helper stashed the engine's exact per-leg
         # strikes/premiums on the row. Use them so paper fires all legs together.
@@ -1478,6 +1595,16 @@ def place_for_strategy(sid, signal_check="daily", timeframe=None):
                                  signal_strike=_sig_strike, signal_price=_sig_price)
         placed.extend(_pl)
         notes.extend(_nt)
+        if signal_check == "intraday" and _pl:
+            # User Log me saaf dikhe: indicator + Saved BT gate pass, aur
+            # order Paper me laga ya Live (broker) me.
+            try:
+                _modes = ",".join(sorted({
+                    str(p.get("mode") or ("live" if p.get("broker_order_id") else "paper"))
+                    for p in _pl}))
+            except Exception:
+                _modes = "paper"
+            notes.append(f"{s.get('name')}: indicator+Saved BT gate PASS ({_bt_summ}) mode={_modes}")
     except Exception as e:
         notes.append(f"strategy {sid} failed: {e}"[:120])
     return {"placed": placed, "notes": notes}
@@ -1499,6 +1626,34 @@ def live_signal_pass(min_interval=240):
             return {"placed": [], "notes": ["no-strategies-table"]}
         placed, notes = [], []
         from utils.helpers import resolve_timeframe as _rt_lv
+        # PER-CYCLE CACHE + SYMBOL PREFETCH: is pass me har (symbol, tf) ke
+        # bars sirf ek baar fetch honge (WS builder pehle), chahe us symbol
+        # par 3 strategies hon. Prefetch bhi parallel hai aur 12s capped -
+        # slow symbol baaki strategies ko nahi rokta (lock 8s par chhod
+        # kar apna fetch kar lega).
+        _cycle_cache = {}
+        try:
+            _uniq = []
+            _seen_u = set()
+            for _s in (rows or []):
+                _k = (str(_s.get("symbol") or "").upper(),
+                      _rt_lv(_s.get("advanced_options"), _s.get("timeframe")))
+                if _k[0] and _k not in _seen_u:
+                    _seen_u.add(_k)
+                    _uniq.append(_k)
+            if _uniq:
+                import concurrent.futures as _cf_pre
+                _today_pre = _ist_today()
+                with _cf_pre.ThreadPoolExecutor(max_workers=min(4, len(_uniq))) as _ex_pre:
+                    _futs = [_ex_pre.submit(_fetch_live_bars, _sym, _tf_u, _today_pre, _cycle_cache)
+                             for (_sym, _tf_u) in _uniq]
+                    for _f in _futs:
+                        try:
+                            _f.result(timeout=12)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
         # Parallel per-strategy live signal check on EACH strategy's own TF.
         def _one_live(_s):
             try:
@@ -1522,11 +1677,13 @@ def live_signal_pass(min_interval=240):
                 _timed_out = False
                 # STRICT per-STRATEGY timeout (not just engine-run): `_intraday_signal`
                 # can't stall `_execute_legs`/premium/order path. One slow
-                # strategy cannot block `live_signal_pass`. 5s + nonblocking.
+                # strategy cannot block `live_signal_pass`. 15s safety-net
+                # (bars cache + parallel prefetch ke saath cycle fast hai).
                 import concurrent.futures as _cf_one
                 _ex1 = _cf_one.ThreadPoolExecutor(max_workers=1)
                 _f1 = _ex1.submit(place_for_strategy, _s.get("id"),
-                                  signal_check="intraday", timeframe=_tf)
+                                  signal_check="intraday", timeframe=_tf,
+                                  cycle_cache=_cycle_cache)
                 try:
                     _res = _f1.result(timeout=_LIVE_TIMEOUT_S)
                 except _cf_one.TimeoutError:
@@ -1552,8 +1709,8 @@ def live_signal_pass(min_interval=240):
                         "_eval_ms": 0}
         try:
             import concurrent.futures as _cf_lv
-            with _cf_lv.ThreadPoolExecutor(max_workers=4) as _ex_lv:
-                _srows = list(rows or [])
+            _srows = list(rows or [])
+            with _cf_lv.ThreadPoolExecutor(max_workers=max(4, min(8, len(_srows) or 4))) as _ex_lv:
                 for _s, r in zip(_srows, _ex_lv.map(_one_live, _srows)):
                     _pl = r.get("placed", [])
                     placed.extend(_pl)
@@ -1568,9 +1725,13 @@ def live_signal_pass(min_interval=240):
                                  + f" (eval={_eval_ms}ms)"), timeframe=_tf_s)
                     elif _pl:
                         _ord = [{"order_id": str(p.get("trade_id", "")), "symbol": str(_s.get("symbol") or ""),
+                                 "mode": str(p.get("mode") or ("live" if p.get("broker_order_id") else "paper")),
                                  "qty": p.get("qty", 1), "price": p.get("entry", 0)} for p in _pl[:4]]
+                        _gate_note = next((n for n in _nt if "gate PASS" in n), "")
+                        _mode_s = _ord[0].get("mode", "paper") if _ord else "paper"
                         _ap_log(_s.get("id"), _s.get("name"), "live", "order placed",
-                                f"{len(_pl)} trade(s) (eval={_eval_ms}ms)", timeframe=_tf_s, order=_ord)
+                                f"{len(_pl)} trade(s) mode={_mode_s} | {_gate_note} (eval={_eval_ms}ms)",
+                                timeframe=_tf_s, order=_ord)
                     else:
                         _ap_log(_s.get("id"), _s.get("name"), "live", "skipped",
                                 (" | ".join(_nt[:3]) or "no signal") + f" (eval={_eval_ms}ms)", timeframe=_tf_s)
@@ -1578,7 +1739,8 @@ def live_signal_pass(min_interval=240):
             for s in rows or []:
                 try:
                     _tf = _rt_lv(s.get("advanced_options"), s.get("timeframe"))
-                    r = place_for_strategy(s.get("id"), signal_check="intraday", timeframe=_tf)
+                    r = place_for_strategy(s.get("id"), signal_check="intraday", timeframe=_tf,
+                                           cycle_cache=_cycle_cache)
                     _pl = r.get("placed", [])
                     placed.extend(_pl)
                     _nt = r.get("notes", []) or []
