@@ -307,3 +307,23 @@ def test_nearest_weekly_expiry_two_day_roll():
     assert eng._nearest_weekly_expiry("2026-12-07") == "2026-12-10"
     # Tue 08-Dec: Thu 10-Dec do din door -> roll -> 17-Dec
     assert eng._nearest_weekly_expiry("2026-12-08") == "2026-12-17"
+
+
+def test_chain_expiries_fallback_latest_date(monkeypatch):
+    """Aaj ka bhavcopy publish nahi hua ho to expiries khaali nahi hoti -
+    latest available date ke expiries milte hain (UI select atak nahi
+    hota)."""
+    import routes.option_chain as oc
+
+    class FakeBhav:
+        def get_expiries(self, sym, date):
+            return ["2026-12-08", "2026-12-29"] if date == "2026-12-04" else []
+
+        def get_dates(self, sym):
+            return ["2026-12-04", "2026-12-03"]
+
+    monkeypatch.setattr(oc, "BhavcopyModel", FakeBhav)
+    assert oc.get_expiries("FINNIFTY", "2026-12-04") == {
+        "expiries": ["2026-12-08", "2026-12-29"]}
+    assert oc.get_expiries("FINNIFTY", "2026-12-07") == {
+        "expiries": ["2026-12-08", "2026-12-29"]}

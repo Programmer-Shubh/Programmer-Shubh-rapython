@@ -196,7 +196,24 @@ def symbols_otm(min_premium: float = 20.0, otm_to: int = 6, dte: int = 28):
 @router.get("/expiries/{symbol}/{date}")
 def get_expiries(symbol: str, date: str):
     bhav = BhavcopyModel()
-    return {"expiries": bhav.get_expiries(symbol, date)}
+    exps = bhav.get_expiries(symbol, date)
+    if not exps:
+        # Aaj ka bhavcopy abhi publish nahi hua hota (intraday) to us date
+        # par expiries khaali aati thi aur UI expiry select "Loading..." par
+        # atak jata tha. Sabse latest available date (<= requested) ke
+        # expiries fallback do taaki select hamesha bhara rahe.
+        try:
+            _dates = bhav.get_dates(symbol) or []
+            for _d in _dates[:10]:
+                if str(_d)[:10] <= str(date)[:10]:
+                    exps = bhav.get_expiries(symbol, _d)
+                    if exps:
+                        break
+            if not exps and _dates:
+                exps = bhav.get_expiries(symbol, _dates[0])
+        except Exception:
+            pass
+    return {"expiries": exps or []}
 
 
 @router.get("/chain/{symbol}/{date}/{expiry}")
