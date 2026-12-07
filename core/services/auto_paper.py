@@ -700,47 +700,81 @@ def _live_latest_bar(symbol, tf):
     return ""
 
 
+def _bar_key(b):
+    _d = str((b or {}).get("trade_date") or "")[:10]
+    _t = str((b or {}).get("bar_time") or "").strip()
+    try:
+        _hp = _t.split(":")
+        _t = f"{int(_hp[0]):02d}:{int(_hp[1]):02d}"
+    except Exception:
+        _t = _t[:5]
+    return (_d, _t)
+
+
+def _merge_bar_lists(hist, fresh):
+    """History + fresh builder bars merge (same bar par fresh/builder jeete).
+    Pehle builder ke <25 bars discard hokar sirf purani scanner history
+    chalti thi - deploy restart ke baad to aaj ke bars hi gayab the, isliye
+    engine ko aaj ki entry kabhi dikhti hi nahi thi (attempts_today=0)."""
+    _by = {}
+    for _b in (hist or []):
+        try:
+            _by[_bar_key(_b)] = _b
+        except Exception:
+            pass
+    for _b in (fresh or []):
+        try:
+            _by[_bar_key(_b)] = _b
+        except Exception:
+            pass
+    return [_by[k] for k in sorted(_by.keys())]
+
+
 def _fetch_live_bars_uncached(sym, tf, today):
     """Bars fetch exactly as _intraday_signal pehle karti thi:
     WS builder pehle (fast), phir 60s intra-cache, phir persisted store,
-    aakhir me scanner REST. Order/status bilkul same - sirf ek jagah."""
-    bars = []
+    aakhir me scanner REST. Order/status bilkul same - sirf ek jagah.
+    FARK: builder ke partial today bars ab history ke SAATH MERGE hote
+    hain (pehle <25 par discard -> engine ko aaj ke bars hi nahi milte the)."""
+    _builder = []
     try:
         from core.services.live_candle_builder import get_bars as _live_bars
-        bars = _live_bars(sym, tf)
+        _builder = _live_bars(sym, tf) or []
     except Exception:
-        bars = []
-    if bars and len(bars) >= 25:
-        return bars
+        _builder = []
+    _hist = None
     _ick = (sym, tf)
     _ic = _INTRA_CACHE.get(_ick)
     if _ic and time.time() - _ic[0] < _INTRA_TTL and len(_ic[1] or []) >= 25:
-        return list(_ic[1])
-    # PERSISTED 5m STORE FIRST (spec §Persistent 1-Month Store):
-    # cached REAL 5m bars survive WS outage/provider 429.
-    try:
-        import datetime as _dtb
-        _endb = _dtb.datetime.strptime(today, "%Y-%m-%d").date()
-        _ist_today = (_dtb.datetime.utcnow() + _dtb.timedelta(hours=5, minutes=30)).date()
-        if _endb == _ist_today:
-            _startb = (_endb - _dtb.timedelta(days=10)).strftime("%Y-%m-%d")
-            from core.services.intraday_cache import get_cached_bars as _cached_bars
-            bars = _cached_bars(sym, tf, _startb, today) or []
-    except Exception:
-        bars = []
-    if not bars or len(bars) < 25:
-        from core.services.scanner import OptionScanner
-        bars = OptionScanner()._fetch_intraday_bars(sym, tf) or []
-    # NEVER cache an empty result in the 60s intra-cache: one provider
-    # failure used to make every strategy report "no fresh bars" for 60s.
-    if bars and len(bars) >= 25:
+        _hist = list(_ic[1])
+    if _hist is None:
+        # PERSISTED 5m STORE FIRST (spec §Persistent 1-Month Store):
+        # cached REAL 5m bars survive WS outage/provider 429.
         try:
-            _INTRA_CACHE[_ick] = (time.time(), bars)
-            if len(_INTRA_CACHE) > 20:
-                _INTRA_CACHE.pop(next(iter(_INTRA_CACHE)))
+            import datetime as _dtb
+            _endb = _dtb.datetime.strptime(today, "%Y-%m-%d").date()
+            _ist_today = (_dtb.datetime.utcnow() + _dtb.timedelta(hours=5, minutes=30)).date()
+            if _endb == _ist_today:
+                _startb = (_endb - _dtb.timedelta(days=10)).strftime("%Y-%m-%d")
+                from core.services.intraday_cache import get_cached_bars as _cached_bars
+                _hist = _cached_bars(sym, tf, _startb, today) or []
         except Exception:
-            pass
-    return bars or []
+            _hist = []
+        if not _hist or len(_hist) < 25:
+            from core.services.scanner import OptionScanner
+            _hist = OptionScanner()._fetch_intraday_bars(sym, tf) or []
+        # NEVER cache an empty result in the 60s intra-cache: one provider
+        # failure used to make every strategy report "no fresh bars" for 60s.
+        if _hist and len(_hist) >= 25:
+            try:
+                _INTRA_CACHE[_ick] = (time.time(), _hist)
+                if len(_INTRA_CACHE) > 20:
+                    _INTRA_CACHE.pop(next(iter(_INTRA_CACHE)))
+            except Exception:
+                pass
+    if _builder:
+        return _merge_bar_lists(_hist, _builder)
+    return _hist or []
 
 
 def _fetch_live_bars(sym, tf, today, cycle_cache=None):

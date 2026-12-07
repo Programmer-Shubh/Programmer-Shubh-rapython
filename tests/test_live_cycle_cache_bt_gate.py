@@ -372,6 +372,42 @@ def test_intraday_signal_detects_still_open_today_entry(monkeypatch):
     assert float(price or 0) > 0, (strike, price, why)
 
 
+def test_fetch_live_bars_merges_fresh_builder_today(monkeypatch):
+    """ROOT BUG: deploy restart ke baad builder ke paas sirf aaj ke kuch
+    bars hote the (<25) - purana code unhe discard karke sirf kal tak ki
+    scanner history deta tha, isliye engine ko aaj ke bars hi nahi milte
+    the (entry_attempts_today=0). Ab fresh builder bars history ke SAATH
+    merge hote hain."""
+    import core.services.auto_paper as ap
+    import core.services.live_candle_builder as lcb
+    import core.services.intraday_cache as icache
+    from core.services.scanner import OptionScanner
+
+    def _bar(d, t, c):
+        return {"trade_date": d, "bar_time": t, "open_price": c,
+                "high_price": c + 5, "low_price": c - 5, "close_price": c, "volume": 0}
+
+    hist = [_bar("2026-12-04", f"{9+i//12:02d}:{(15+i*5)%60:02d}", 25600.0 + i)
+            for i in range(30)]
+    fresh = [_bar("2026-12-07", "09:15", 25770.0), _bar("2026-12-07", "09:20", 25775.0),
+             _bar("2026-12-07", "09:35", 25776.1)]
+    monkeypatch.setattr(lcb, "get_bars", lambda sym, tf, max_bars=120: list(fresh))
+    monkeypatch.setattr(icache, "get_cached_bars", lambda *a, **k: [])
+    monkeypatch.setattr(OptionScanner, "_fetch_intraday_bars",
+                        lambda self, sym, tf: list(hist))
+    _saved_ic = ap._INTRA_CACHE.pop(("NIFTY", "5m"), None)
+    try:
+        out = ap._fetch_live_bars_uncached("NIFTY", "5m", "2026-12-07")
+    finally:
+        if _saved_ic is not None:
+            ap._INTRA_CACHE[("NIFTY", "5m")] = _saved_ic
+    keys = [(b["trade_date"], b["bar_time"][:5]) for b in out]
+    assert ("2026-12-07", "09:35") in keys, keys[-5:]
+    assert ("2026-12-04", "09:15") in keys
+    assert keys == sorted(keys)
+    assert len(keys) == len(set(keys)) == 33
+
+
 def test_nearest_weekly_expiry_two_day_roll():
     """2-day roll: expiry bar-date ke 2 din ke andar ho to next weekly."""
     from core.services.backtest_engine import BacktestEngine
