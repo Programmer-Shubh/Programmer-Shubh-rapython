@@ -119,6 +119,29 @@ def test_hung_backtest_times_out_and_can_retry(monkeypatch):
         _drop()
 
 
+def test_heal_saved_metrics_and_validation():
+    """Saved result me metrics.total_trades=0 par trade_list me trades hon
+    (purana integrity bug) to read par metrics recover ho + stale DD
+    mismatch validation refresh ho jaye."""
+    import routes.strategies as S
+    tl = [{"pnl": 1381.85}, {"pnl": -188.28}, {"pnl": 1000.0}]
+    res = {"metrics": {"total_trades": 0, "max_drawdown": 0.02,
+                       "equity_curve": []},
+           "trade_list": tl,
+           "validation": {"ok": False,
+                          "failed": ["drawdown mismatch: calc=100.02 shown=0.02"]}}
+    out = S._heal_result_metrics(res)
+    m = out["metrics"]
+    assert m["total_trades"] == 3, m
+    assert m["winning_trades"] == 2 and m["losing_trades"] == 1, m
+    assert abs(m["net_pnl"] - 2193.57) < 0.01, m
+    assert m["equity_curve"] == [1381.85, 1193.57, 2193.57], m
+    v = out["validation"]
+    assert not any("drawdown mismatch" in f for f in (v.get("failed") or [])), v
+    # Original dict mutate nahi hota
+    assert res["metrics"]["total_trades"] == 0
+
+
 def test_frontend_has_single_bt_source():
     root = os.path.join(os.path.dirname(__file__), "..")
     html = open(os.path.join(root, "static", "index.html"), encoding="utf-8").read()

@@ -339,17 +339,77 @@ def _resolve_saved_result(row):
             except Exception:
                 res = None
         if isinstance(res, dict) and (res.get("metrics") or res.get("trade_list") is not None):
-            return res, stored_at, "last_backtest"
+            return _heal_result_metrics(res), stored_at, "last_backtest"
         # last_backtest khaali/corrupt - history archive se (jo card par
         # pehle se 'Saved BT' dikha raha hai).
         _arc = _latest_archived_result(row.get("id"))
         if _arc:
             ares, aat = _arc
             if isinstance(ares, dict) and (ares.get("metrics") or ares.get("trade_list") is not None):
-                return ares, (aat or stored_at), "history"
+                return _heal_result_metrics(ares), (aat or stored_at), "history"
     except Exception:
         pass
     return None, (row.get("last_backtest_at") or ""), ""
+
+
+def _heal_result_metrics(res):
+    """Saved result me metrics.total_trades=0 ho par trade_list/per_symbol me
+    asli trades hon (purane runs ka integrity bug: Detail page 0 trades /
+    ₹0 dikhata tha) to metrics ko trade_list se recover karo + stored
+    validation ko current validator se refresh karo. Ek hi jagah - isliye
+    detail page, history aur cards sab consistent ho jate hain."""
+    import json as _jsm
+    try:
+        if not isinstance(res, dict):
+            return res
+        res = dict(res)
+        m = res.get("metrics") or {}
+        tl = res.get("trade_list") or m.get("trade_list") or []
+        if int(m.get("total_trades") or 0) == 0 and tl:
+            pnls = []
+            for t in tl:
+                try:
+                    pnls.append(float((t or {}).get("pnl") or 0))
+                except Exception:
+                    pnls.append(0.0)
+            wins = [p for p in pnls if p > 0]
+            losses = [abs(p) for p in pnls if p <= 0]
+            m = dict(m)
+            m["total_trades"] = len(pnls)
+            m["winning_trades"] = len(wins)
+            m["losing_trades"] = len(losses)
+            m["win_rate"] = round(len(wins) / len(pnls) * 100, 2)
+            m["loss_rate"] = round(100 - m["win_rate"], 2)
+            m["net_pnl"] = round(sum(pnls), 2)
+            m["avg_win"] = round(sum(wins) / len(wins), 2) if wins else 0.0
+            m["avg_loss"] = round(sum(losses) / len(losses), 2) if losses else 0.0
+            m["avg_profit_per_trade"] = round(sum(pnls) / len(pnls), 2)
+            m["profit_factor"] = (round(sum(wins) / max(sum(losses), 0.01), 4)
+                                  if losses else (999999.0 if wins else 0.0))
+            m["profit_factor_infinite"] = bool(wins and not losses)
+            m["expectancy"] = m["avg_profit_per_trade"]
+            if not m.get("equity_curve"):
+                _cum = 0.0
+                _eq = []
+                for _p in pnls:
+                    _cum += _p
+                    _eq.append(round(_cum, 2))
+                m["equity_curve"] = _eq
+            res["metrics"] = m
+        # Stored validation purane validator ka output ho sakta hai (fake
+        # drawdown mismatch) - current validator se dobara nikalo.
+        try:
+            if isinstance(res.get("validation"), dict):
+                from routes.strategy_builder import _validate_result as _vres
+                _mm = res.get("metrics") or {}
+                res["validation"] = _vres(
+                    _mm, res.get("per_symbol") or {},
+                    res.get("trade_list") or _mm.get("trade_list") or [])
+        except Exception:
+            pass
+        return res
+    except Exception:
+        return res
 
 
 def data_source_badge(result) -> str:
