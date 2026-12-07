@@ -167,6 +167,11 @@ def test_frontend_has_single_bt_source():
     # 429 par purani "No BT yet" paint zinda nahi rehti (TTL cache).
     assert "_cachedHtml('robotSavedCache_v2')" in html
     assert "_cachedHtml('stratCardsCache')" in html
+    # Date Range default: end = aaj-2 din, start = end-20 din; Edit future
+    # end date ko isi default par clamp karta hai.
+    assert "function _defaultDateRange()" in html
+    assert "Date.now()-2*86400000" in html
+    assert "if(!_ed || _ed>_dr.end){ set('eb-start',_dr.start); set('eb-end',_dr.end); }" in html
     # Purana misleading "No BT yet — click Backtest" text hataya gaya.
     assert 'const dis=isExp?' not in html
     assert "No BT yet — click Backtest" not in html

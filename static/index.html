@@ -3079,11 +3079,14 @@ let _lastOpenTrdHTML = null;
     // run as a real spread with net premium. Settings come from the eb-* controls above.
     let posLegs=[], posTemplate='';
     let _posSpot=0, _posLot=0, _posStep=50, _posExpiry='', _posCtxSym='', _posCtxHint='', _posCtxSrc='';
+    // Default backtest range (user rule): END = aaj se 2 din PEHLE (market ka
+    // pura available data), START = end se 20 din pehle.
+    function _defaultDateRange(){const end=new Date(Date.now()-2*86400000);const start=new Date(end.getTime()-20*86400000);return {start:start.toISOString().split('T')[0],end:end.toISOString().split('T')[0]};}
     function posFillDates(){try{
-        const end=new Date(), start=new Date(end.getTime()-20*86400000);
+        const {start,end}=_defaultDateRange();
         const es=document.getElementById('eb-start'), ee=document.getElementById('eb-end');
-        if(es&&!es.value) es.value=start.toISOString().split('T')[0];
-        if(ee&&!ee.value) ee.value=end.toISOString().split('T')[0];
+        if(es&&!es.value) es.value=start;
+        if(ee&&!ee.value) ee.value=end;
     }catch(e){}}
     function posSymbol(){return document.getElementById('eb-symbol')?.value||'NIFTY';}
     // 2+ symbols: checkboxes se selected list. Koi check na ho to primary symbol.
@@ -3707,10 +3710,11 @@ let _lastOpenTrdHTML = null;
     }
     try{setTimeout(()=>{posFillDates();if(!posLegs.length)posLegs=[{option_type:'CE',transaction:'buy',strike_selection:'atm',otm_distance:0,lots:1,expiry:'weekly'}];posRenderLegs();ebUpdateSummary();try{posHighlightEntryWindow();}catch(e){}},350);}catch(e){}
     function ebFillDates(){try{
-        const end=new Date(); const start=new Date(end.getTime()-20*86400000);
+        // Same single default: end = today-2 din, start = end-20 din.
+        const {start,end}=_defaultDateRange();
         const es=document.getElementById('eb-start'), ee=document.getElementById('eb-end');
-        if(es&&!es.value) es.value=start.toISOString().split('T')[0];
-        if(ee&&!ee.value) ee.value=end.toISOString().split('T')[0];
+        if(es&&!es.value) es.value=start;
+        if(ee&&!ee.value) ee.value=end;
     }catch(e){}}
     try{setTimeout(()=>{ebFillDates();ebUpdateSummary();},300);}catch(e){}
 
@@ -3782,8 +3786,15 @@ let _lastOpenTrdHTML = null;
             try{posOnSymbolChange();}catch(e){}
             set('eb-tf',ao.timeframe||s.timeframe||'5m');
             set('eb-mode',ao.trade_mode||'intraday');
-            set('eb-start',(s.start_date||'').slice(0,10));
-            set('eb-end',(s.end_date||'').slice(0,10));
+            // Date Range: saved dates hi dikhao, LEKIN agar end date future
+            // me hai (aaj-2 se aage, jahan data hota hi nahi) to default range
+            // lagao: end = aaj-2, start = end-20 (user rule).
+            try{
+                const _dr=_defaultDateRange();
+                const _sd=(s.start_date||'').slice(0,10), _ed=(s.end_date||'').slice(0,10);
+                if(!_ed || _ed>_dr.end){ set('eb-start',_dr.start); set('eb-end',_dr.end); }
+                else { set('eb-start',_sd); set('eb-end',_ed); }
+            }catch(e){ set('eb-start',(s.start_date||'').slice(0,10)); set('eb-end',(s.end_date||'').slice(0,10)); }
             // Preserve saved risk on Edit->Save; don't default back to `pt`.
             try{window._posSavedAdvanced=ao||{};}catch(e){}
             try{window._posSavedRisk=rm||{};}catch(e){}
