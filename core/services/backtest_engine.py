@@ -3740,6 +3740,28 @@ class BacktestEngine:
                     val = _px2.get(_oc2)
             except Exception:
                 val = None
+        if not val and bool(getattr(self, "_allow_live_premium", False)):
+            # Chain-map fallback (scan only): NSE proxy chain me jo expiry
+            # उपलब्ध ho (aksar sirf nearest weekly), usi ka असली LTP lo.
+            # FINNIFTY par engine _expiry_for_date bhi monthly deta hai,
+            # isliye upar wala branch match nahi hota tha - yeh wala pakadta
+            # hai. Chain map cache hai (per-symbol TTL), aur scan memo isko
+            # per-contract ek baar hi kharch karta hai. Asli order pricing
+            # _execute_legs me exact contract par hoti hai.
+            try:
+                from core.services.free_data import fetch_nse_option_chain as _fnc3
+                _chain3 = _fnc3(self.bt_symbol) or {}
+                _opt3 = str(option_type or "").upper()
+                for _expk in sorted(_chain3.keys(), reverse=True):
+                    _emap3 = _chain3.get(_expk) or {}
+                    _row3 = (_emap3.get(float(strike or 0))
+                             or _emap3.get(int(float(strike or 0))) or {})
+                    _v3 = _row3.get(_opt3)
+                    if _v3 and float(_v3) > 0:
+                        val = float(_v3)
+                        break
+            except Exception:
+                val = None
         try:
             val = float(val) if val and float(val) > 0 else None
         except Exception:

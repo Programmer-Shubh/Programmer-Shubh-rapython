@@ -237,3 +237,27 @@ def test_scan_premium_nearest_expiry_fallback(monkeypatch):
     monkeypatch.setattr(cp, "get_contract_ltps", fake_gcl)
     assert eng._entry_premium("2026-12-07", 28623, 28600, "CE") == 609.7
     assert seen["expiry"] == "2026-12-08", seen
+
+
+def test_scan_premium_chain_map_fallback(monkeypatch):
+    """Engine expiry monthly (29th) ho to bhi scan NSE proxy chain ke
+    nearest available expiry (weekly 8th) ka asli LTP use kare. Bina iske
+    FINNIFTY par saari entries no_real_option_premium se skip hoti thin."""
+    import core.services.free_data as fd
+    from core.services.backtest_engine import BacktestEngine
+    eng = BacktestEngine(is_live=False)
+    eng._skip_db = True
+    eng._live_signal_scan = True
+    eng._scan_from_date = "2026-12-07"
+    eng._allow_live_premium = True
+    eng.bt_symbol = "FINNIFTY"
+    eng.bt_expiry = "2026-12-29"
+    eng._lakehouse_premium = lambda *a, **k: None
+    eng._db_premium = lambda *a, **k: None
+    eng._live_contract_cached = lambda *a, **k: None
+    eng._expiry_for_date = lambda d: "2026-12-29"   # monthly == bt_expiry
+    monkeypatch.setattr(fd, "fetch_nse_option_chain",
+                        lambda sym: {"2026-12-08": {28600.0: {"CE": 609.7,
+                                                               "PE": 402.0}}})
+    assert eng._entry_premium("2026-12-07", 28623, 28600, "CE") == 609.7
+    assert eng._entry_premium("2026-12-07", 28623, 28600, "PE") == 402.0
