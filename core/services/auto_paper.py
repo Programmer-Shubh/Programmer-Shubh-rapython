@@ -1226,6 +1226,16 @@ def _intraday_signal(sid, s, today, need_more_than=0, timeframe=None, timeout_s=
         _dl = bool(getattr(_engine_holder.get("eng"), "_deadline_hit", False))
         if _dl:
             _why.append("engine deadline reached")
+        try:
+            _se_today = [e for e in _scan_entries
+                         if str(e.get("date") or e.get("entry_date") or "")[:10] == today]
+            _why.append(f"scan_entries_today={len(_se_today)}")
+            if _scan_entries and not _se_today:
+                _why.append(f"scan_entries_total={len(_scan_entries)}")
+            if _se_today:
+                _why.append(f"first_today={_se_today[0].get('date')} {_se_today[0].get('time')}")
+        except Exception:
+            pass
         return None, (f"no {_tf0} signal right now"
                       + (f" ({len(bars)} bars, {'; '.join(_why)})" if _why else "")), None, 0.0
     except Exception as e:
