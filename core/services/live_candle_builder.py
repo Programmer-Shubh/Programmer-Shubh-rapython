@@ -118,8 +118,25 @@ def get_bars(symbol, tf="5m", max_bars=120):
         tf = str(tf or "5m").lower()
         with _LOCK:
             lst = list(_BARS.get((sym, tf), []))
-        if not lst:
-            lst = _load_persisted(sym, tf)
+        # MERGE persisted + memory hamesha: restart ke baad memory me sirf
+        # kuch bars hote hain, pehle persisted IGNORE ho jata tha aur aaj ke
+        # subah ke bars gayab -> engine ko aaj ka signal dikhta hi nahi tha.
+        _persisted = _load_persisted(sym, tf) or []
+        if _persisted:
+            _by = {}
+            for _b in _persisted:
+                try:
+                    _by[(str(_b.get("trade_date") or "")[:10],
+                         str(_b.get("bar_time") or "")[:5])] = _b
+                except Exception:
+                    pass
+            for _b in lst:
+                try:
+                    _by[(str(_b.get("trade_date") or "")[:10],
+                         str(_b.get("bar_time") or "")[:5])] = _b
+                except Exception:
+                    pass
+            lst = [_by[k] for k in sorted(_by.keys())]
         out = []
         for b in lst:
             d = dict(b)

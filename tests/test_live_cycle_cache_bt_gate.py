@@ -412,6 +412,32 @@ def test_fetch_live_bars_merges_fresh_builder_today(monkeypatch):
     assert len(keys) == len(set(keys)) == 33
 
 
+def test_builder_get_bars_merges_persisted_after_restart(monkeypatch):
+    """Restart ke baad memory me sirf 1-2 bars hote hain; persisted (DB)
+    subah ke bars merge hone chahiye warna engine ko aaj ka signal dikhta
+    hi nahi tha (entry_attempts_today=0)."""
+    import core.services.live_candle_builder as lcb
+
+    def _bar(d, t, c):
+        return {"trade_date": d, "bar_time": t, "open_price": c,
+                "high_price": c + 5, "low_price": c - 5, "close_price": c,
+                "volume": 0, "_bs": 0}
+
+    persisted = [_bar("2026-12-04", "14:55", 25680.0),
+                 _bar("2026-12-07", "09:35", 25776.0)]
+    memory = [_bar("2026-12-07", "13:45", 25740.0),
+              _bar("2026-12-07", "09:35", 25780.0)]   # duplicate key, memory jeete
+    monkeypatch.setattr(lcb, "_load_persisted", lambda sym, tf: list(persisted))
+    monkeypatch.setitem(lcb._BARS, ("NIFTY", "5m"), list(memory))
+    out = lcb.get_bars("NIFTY", "5m", max_bars=120)
+    keys = [(b["trade_date"], b["bar_time"][:5]) for b in out]
+    assert ("2026-12-07", "09:35") in keys, keys
+    assert ("2026-12-04", "14:55") in keys
+    assert ("2026-12-07", "13:45") in keys
+    _dup = [b for b in out if b["bar_time"][:5] == "09:35"]
+    assert _dup and _dup[0]["close_price"] == 25780.0   # memory wins
+
+
 def test_nearest_weekly_expiry_two_day_roll():
     """2-day roll: expiry bar-date ke 2 din ke andar ho to next weekly."""
     from core.services.backtest_engine import BacktestEngine
