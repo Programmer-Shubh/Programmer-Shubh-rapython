@@ -3762,6 +3762,24 @@ class BacktestEngine:
                         break
             except Exception:
                 val = None
+        if not val and bool(getattr(self, "_allow_live_premium", False)):
+            # Aakhri scan fallback: expiry khaali = pricer nearest contract
+            # (Fyers broker-quote) try karega - yehi path live chain page
+            # par kaam karta hai jab monthly-expiry fetch miss hota hai.
+            # Deadline ke paas ho to skip (scan timeout na bane).
+            try:
+                _dl_ok = True
+                try:
+                    _dl_ok = not self._deadline_reached(4.0)
+                except Exception:
+                    _dl_ok = True
+                if _dl_ok:
+                    from core.services.contract_pricer import get_contract_ltps as _gcl4
+                    _oc4 = (float(strike), str(option_type or "").upper())
+                    _px4 = _gcl4(self.bt_symbol, [_oc4], "") or {}
+                    val = _px4.get(_oc4)
+            except Exception:
+                val = None
         try:
             val = float(val) if val and float(val) > 0 else None
         except Exception:
