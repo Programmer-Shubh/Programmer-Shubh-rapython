@@ -3828,6 +3828,26 @@ class BacktestEngine:
                     val = _px4.get(_oc4)
             except Exception:
                 val = None
+        if not val and bool(getattr(self, "_live_signal_scan", False)):
+            # SCAN-ONLY proxy: saare real sources miss hon (Fyers token dead
+            # / recorder wipe) to pichle trading day ka isi strike/opt ka
+            # DB close sirf SIGNAL DETECTION ke liye use karo - warna
+            # indicator signal kabhi fire hi nahi hota tha (saari entries
+            # no_real_option_premium). Asli order pricing _execute_legs(me
+            # exact live LTP par hi hoti hai; proxy kabhi order price nahi
+            # banta, aur live price na mile to order honestly nahi lagta.
+            try:
+                from core.models.database import Database as _DBp
+                _rowp = _DBp.get_instance().fetch_one(
+                    "SELECT close_price FROM bhavcopy_data WHERE symbol=?"
+                    " AND strike_price=? AND option_type=? AND trade_date<?"
+                    " AND close_price>0 ORDER BY trade_date DESC LIMIT 1",
+                    [self.bt_symbol, float(strike or 0),
+                     str(option_type or "").upper(), str(date)[:10]])
+                if _rowp and float(_rowp.get("close_price") or 0) > 0:
+                    val = float(_rowp["close_price"])
+            except Exception:
+                val = None
         try:
             val = float(val) if val and float(val) > 0 else None
         except Exception:

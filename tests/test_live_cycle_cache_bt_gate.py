@@ -293,6 +293,33 @@ def test_scan_premium_auto_selects_weekly_expiry(monkeypatch):
     assert seen[0] is None and "2026-12-15" in seen, seen
 
 
+def test_scan_premium_prev_close_proxy_last_resort(monkeypatch):
+    """Saare real sources miss hon (Fyers token dead) to scan sirf signal
+    detection ke liye pichle din ka DB close proxy use kare - warna
+    indicator signal kabhi fire hi nahi hota tha."""
+    import core.services.contract_pricer as cp
+    import core.services.free_data as fd
+    from core.models.database import Database
+    from core.services.backtest_engine import BacktestEngine
+    eng = BacktestEngine(is_live=False)
+    eng._skip_db = True
+    eng._live_signal_scan = True
+    eng._scan_from_date = "2026-12-07"
+    eng._allow_live_premium = True
+    eng.bt_symbol = "NIFTY"
+    eng.bt_expiry = "2026-12-08"
+    eng._lakehouse_premium = lambda *a, **k: None
+    eng._db_premium = lambda *a, **k: None
+    eng._live_contract_cached = lambda *a, **k: None
+    eng._expiry_for_date = lambda d: "2026-12-08"
+    monkeypatch.setattr(cp, "get_contract_ltps", lambda *a, **k: {})
+    monkeypatch.setattr(fd, "fetch_nse_option_chain", lambda sym: {})
+    db = Database.get_instance()
+    monkeypatch.setattr(db, "fetch_one",
+                        lambda q, p=None: {"close_price": 137.5})
+    assert eng._entry_premium("2026-12-07", 25750, 25750, "CE") == 137.5
+
+
 def test_nearest_weekly_expiry_two_day_roll():
     """2-day roll: expiry bar-date ke 2 din ke andar ho to next weekly."""
     from core.services.backtest_engine import BacktestEngine
