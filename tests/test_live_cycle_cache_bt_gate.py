@@ -63,32 +63,42 @@ def test_bt_gate_defaults_and_thresholds():
     import core.services.auto_paper as ap
     m = {"total_trades": 25, "win_rate": 4.0, "net_pnl": -100.0,
          "profit_factor": 0.21}
+    good = {"total_trades": 8, "win_rate": 62.5, "net_pnl": 1000.0,
+            "profit_factor": 2.27}
     # No BT -> fail
     ok, why, _ = ap._saved_bt_gate(_row(None), {})
     assert ok is False and "Saved BT nahi hai" in why, why
-    # 0-trade BT -> fail (default min 1)
-    ok, why, _ = ap._saved_bt_gate(_row(dict(m, total_trades=0)), {})
-    assert ok is False, why
-    # BT present, koi threshold nahi -> pass (purana behavior barkarar)
-    ok, why, summ = ap._saved_bt_gate(_row(m), {})
-    assert ok is True and "25 trades" in summ, (why, summ)
-    # Strategy-wise PF threshold fail
-    ok, why, _ = ap._saved_bt_gate(_row(m), {"bt_gate_profit_factor": 1.0})
+    # Defaults HAMESHA ON: kam-zor BT (PF 0.21 / WR 4%) default gate par fail
+    ok, why, _ = ap._saved_bt_gate(_row(m), {})
     assert ok is False and "PF" in why, why
-    # Strategy-wise WR threshold fail / pass boundary
-    ok, why, _ = ap._saved_bt_gate(_row(m), {"bt_gate_win_rate": 50})
-    assert ok is False and "WR" in why, why
-    ok, _, _ = ap._saved_bt_gate(_row(m), {"bt_gate_win_rate": 4})
-    assert ok is True
-    # Infinite PF hamesha PF threshold pass
-    ok, _, _ = ap._saved_bt_gate(
-        _row(dict(m, profit_factor_infinite=True)),
-        {"bt_gate_profit_factor": 2.0})
-    assert ok is True
-    # Min-trades threshold
-    ok, why, _ = ap._saved_bt_gate(_row(dict(m, total_trades=3)),
-                                   {"bt_gate_min_trades": 5})
+    # Achha BT defaults par pass (>=5 trades, PF>=1.0, WR>=50)
+    ok, why, summ = ap._saved_bt_gate(_row(good), {})
+    assert ok is True and "8 trades" in summ, (why, summ)
+    # Default min-trades 5: 3-trade BT (achhe PF/WR ke saath bhi) fail
+    ok, why, _ = ap._saved_bt_gate(
+        _row(dict(good, total_trades=3)), {})
     assert ok is False and "trades 3 < 5" in why, why
+    # Default WR 50: PF achha par WR kam -> fail
+    ok, why, _ = ap._saved_bt_gate(
+        _row(dict(good, win_rate=40.0)), {})
+    assert ok is False and "WR" in why, why
+    # Per-strategy calibrated thresholds (purani strategies par save hote
+    # hain): kamzor BT apne calibrated thresholds par pass
+    cal = {"bt_gate_min_trades": 5, "bt_gate_profit_factor": 0.1,
+           "bt_gate_win_rate": 2.0}
+    ok, why, _ = ap._saved_bt_gate(_row(m), cal)
+    assert ok is True, why
+    # Calibrated threshold se neeche -> fail
+    ok, why, _ = ap._saved_bt_gate(_row(dict(m, profit_factor=0.05)), cal)
+    assert ok is False and "PF" in why, why
+    # Infinite PF default PF check pass (WR default phir bhi lagega)
+    ok, why, _ = ap._saved_bt_gate(
+        _row(dict(good, profit_factor_infinite=True),), {})
+    assert ok is True, why
+    # Explicit min-trades override
+    ok, why, _ = ap._saved_bt_gate(_row(dict(good, total_trades=3)),
+                                   {"bt_gate_min_trades": 3})
+    assert ok is True, why
 
 
 def _mk(db, name, bt_json=None):

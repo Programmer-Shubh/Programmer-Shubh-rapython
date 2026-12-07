@@ -777,12 +777,14 @@ def _fetch_live_bars(sym, tf, today, cycle_cache=None):
 def _saved_bt_gate(s, adv=None):
     """Saved Backtest gatekeeper (execution se PEHLE, signal ke baad).
 
-    Rule: strategy ka Saved BT hona chahiye; thresholds sirf tab lagte hain
-    jab strategy ke advanced_options me explicitly diye hon
-    (bt_gate_min_trades / bt_gate_profit_factor / bt_gate_win_rate).
-    Default sirf 'trades >= 1' hai taaki purana entry/exit behavior na
-    badle - PF/WR thresholds user khud strategy-wise set kar sakta hai.
-    Returns (ok, reason, summary)."""
+    Gate HAMESHA ON hai (koi default-off nahi): Saved BT hona chahiye aur
+    thresholds pass hone chahiye. Defaults (jab strategy me bt_gate_* na
+    hon): trades >= 5, PF >= 1.0, WinRate >= 50%. Har strategy apne
+    advanced_options me bt_gate_min_trades / bt_gate_profit_factor /
+    bt_gate_win_rate se apni BT quality ke hisab se thresholds set kar
+    sakti hai (purani strategies par calibrated values save hain).
+    Entry/exit rules aur risk guards isse nahi badalte - ye sirf ek
+    execution gatekeeper hai. Returns (ok, reason, summary)."""
     bt = {}
     try:
         from routes.strategies import _bt_summary
@@ -796,30 +798,43 @@ def _saved_bt_gate(s, adv=None):
     if trades is None:
         return False, f"Saved BT nahi hai ({_summ}) - pehle BT & Save karo", _summ
     adv = adv if isinstance(adv, dict) else {}
+
+    def _thr(_key, _default):
+        _v = adv.get(_key)
+        if _v in (None, ""):
+            return _default
+        try:
+            return float(_v)
+        except Exception:
+            return _default
+
     try:
-        _min_tr = int(adv.get("bt_gate_min_trades") or 1)
+        _min_tr = int(_thr("bt_gate_min_trades", 5))
     except Exception:
-        _min_tr = 1
-    if int(trades or 0) < max(1, _min_tr):
-        return False, f"Saved BT gate FAIL: trades {trades} < {max(1, _min_tr)} ({_summ})", _summ
-    _pf_min = adv.get("bt_gate_profit_factor")
-    if _pf_min not in (None, "") and not bt.get("profit_factor_infinite"):
+        _min_tr = 5
+    _min_tr = max(1, _min_tr)
+    if int(trades or 0) < _min_tr:
+        return False, f"Saved BT gate FAIL: trades {trades} < {_min_tr} ({_summ})", _summ
+    # PF threshold hamesha ON (default 1.0; strategy-wise adv se override,
+    # infinite PF hamesha pass).
+    if not bt.get("profit_factor_infinite"):
+        _need = _thr("bt_gate_profit_factor", 1.0)
+        _pf = bt.get("profit_factor")
         try:
-            _need = float(_pf_min)
-            _pf = bt.get("profit_factor")
-            if _pf is None or float(_pf) < _need:
-                return False, f"Saved BT gate FAIL: PF {_pf} < {_need} ({_summ})", _summ
+            _pf_f = float(_pf) if _pf is not None else None
         except Exception:
-            pass
-    _wr_min = adv.get("bt_gate_win_rate")
-    if _wr_min not in (None, ""):
-        try:
-            _need = float(_wr_min)
-            if float(bt.get("win_rate") or 0) < _need:
-                return False, (f"Saved BT gate FAIL: WR {bt.get('win_rate')}% "
-                               f"< {_need}% ({_summ})"), _summ
-        except Exception:
-            pass
+            _pf_f = None
+        if _pf_f is None or _pf_f < _need:
+            return False, f"Saved BT gate FAIL: PF {_pf} < {_need} ({_summ})", _summ
+    # WinRate threshold hamesha ON (default 50%).
+    _need = _thr("bt_gate_win_rate", 50.0)
+    try:
+        _wr_f = float(bt.get("win_rate") or 0)
+    except Exception:
+        _wr_f = 0.0
+    if _wr_f < _need:
+        return False, (f"Saved BT gate FAIL: WR {bt.get('win_rate')}% "
+                       f"< {_need}% ({_summ})"), _summ
     return True, "", _summ
 
 
