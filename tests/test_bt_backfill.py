@@ -167,6 +167,10 @@ def test_frontend_has_single_bt_source():
     # 429 par purani "No BT yet" paint zinda nahi rehti (TTL cache).
     assert "_cachedHtml('robotSavedCache_v2')" in html
     assert "_cachedHtml('stratCardsCache')" in html
+    # 429 circuit-breaker + Retry-After + in-flight dedupe maujood hon.
+    assert "window._rlUntil" in html
+    assert "retryAfter" in html
+    assert "_inflight[key]" in html
     # Date Range default: end = aaj-2 din, start = end-20 din; Edit future
     # end date ko isi default par clamp karta hai.
     assert "function _defaultDateRange()" in html

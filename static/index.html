@@ -833,15 +833,56 @@
     const _origA = async (u, o) => {
         const r = await fetch(u, o);
         const t = await r.text();
-        if(!r.ok){ const e = new Error('HTTP '+r.status); e.status = r.status; throw e; }
+        if(!r.ok){
+            const e = new Error('HTTP '+r.status); e.status = r.status;
+            // Retry-After (agar edge bheje) + global 429 circuit-breaker: 429 ke
+            // baad site thodi der koi request na bheje, warna block lamba
+            // khinchta hai (limit cross hone par din bhar ka block).
+            try{const ra=parseInt(r.headers.get('retry-after')||'');if(ra>0)e.retryAfter=ra;}catch(_){}
+            if(r.status===429){try{window._rlUntil=Math.max(window._rlUntil||0,Date.now()+20000);}catch(_){}}
+            throw e;
+        }
         try { return JSON.parse(t); } catch(e) { throw new Error(t.slice(0,400)); }
     };
-    async function A_retry(u, o, retries=2){ let last; for(let i=0;i<=retries;i++){ try{ return await _origA(u,o); }catch(e){ last=e; const st=(e&&e.status)||0; const transient=!st||st===408||st===429||st>=500; if(i<retries && transient){ // 429 (Render/Cloudflare edge) par lamba backoff - chhoti wait par phir 429 aata tha
-                const wait=(st===429)?((1500+Math.random()*1500)*(i+1)):(700+Math.random()*700*(i+1));
-                await new Promise(r=>setTimeout(r, wait)); continue; } } } throw last; }
-    // Patch global A/P to use retry + user-friendly toast on failure
+    async function _rlWait(){
+        // 429 circuit-breaker: block ke dauran request bhejna band (max 10s
+        // wait; uske baad phir try - hamesha hang nahi rahenge).
+        try{
+            const left=(window._rlUntil||0)-Date.now();
+            if(left>0)await new Promise(r=>setTimeout(r, Math.min(left, 10000)));
+        }catch(e){}
+    }
+    async function A_retry(u, o, retries=3){
+        let last;
+        for(let i=0;i<=retries;i++){
+            await _rlWait();
+            try{ return await _origA(u,o); }
+            catch(e){
+                last=e; const st=(e&&e.status)||0;
+                const transient=!st||st===408||st===429||st>=500;
+                if(i<retries && transient){
+                    // 429: exponential + jitter (Retry-After ho to wahi)
+                    const wait=(st===429)
+                        ? (e.retryAfter?e.retryAfter*1000:Math.min(15000,(1500*Math.pow(2,i))+Math.random()*800))
+                        : (700+Math.random()*700*(i+1));
+                    await new Promise(r=>setTimeout(r, wait)); continue;
+                }
+            }
+        }
+        throw last;
+    }
+    // Patch global A/P to use retry + user-friendly toast on failure.
+    // In-flight dedupe: ek hi GET URL agar kai jagah se ek saath aaye to
+    // SIRF EK network request (Render edge 429 ka bada source).
     const _oldA = A; const _oldP = P;
-    A = async (u, o) => { try { return await A_retry(u, o); } catch(e){ console.warn('API failed', u, e.message); throw e; } };
+    const _inflight = {};
+    A = async (u, o) => {
+        const key = u + (o ? JSON.stringify(o) : '');
+        if(_inflight[key]) return _inflight[key];
+        const p = (async()=>{ try { return await A_retry(u, o); } catch(e){ console.warn('API failed', u, e.message); throw e; } finally { delete _inflight[key]; } })();
+        _inflight[key] = p;
+        return p;
+    };
     P = async (u, o) => { try { return await A_retry(u, o); } catch(e){ console.warn('API failed', u, e.message); throw e; } };
     // Shared GET cache (8s TTL + in-flight dedupe): ek hi endpoint ek saath
     // kai jagah se call hota hai (loadStrats + loadRobotSaved + backfill poll)
