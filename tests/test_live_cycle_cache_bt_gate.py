@@ -228,6 +228,8 @@ def test_scan_premium_nearest_expiry_fallback(monkeypatch):
     eng._db_premium = lambda *a, **k: None
     eng._live_contract_cached = lambda *a, **k: None
     eng._expiry_for_date = lambda d: "2026-12-08"
+    from core.models.database import Database as _DBt
+    monkeypatch.setattr(_DBt.get_instance(), "fetch_one", lambda q, p=None: None)
     seen = {}
 
     def fake_gcl(sym, contracts, expiry="", **k):
@@ -259,6 +261,8 @@ def test_scan_premium_chain_map_fallback(monkeypatch):
     eng._live_contract_cached = lambda *a, **k: None
     eng._expiry_for_date = lambda d: "2026-12-29"   # monthly == bt_expiry
     import core.services.contract_pricer as cp
+    from core.models.database import Database as _DBt2
+    monkeypatch.setattr(_DBt2.get_instance(), "fetch_one", lambda q, p=None: None)
     monkeypatch.setattr(cp, "get_contract_ltps", lambda *a, **k: {})
     monkeypatch.setattr(fd, "fetch_nse_option_chain",
                         lambda sym: {"2026-12-08": {28600.0: {"CE": 609.7,
