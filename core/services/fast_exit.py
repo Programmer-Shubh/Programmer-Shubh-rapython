@@ -108,12 +108,16 @@ def _open_trades():
     ts, rows = _TRADES_CACHE
     if now - ts < _TRADES_TTL:
         return rows
-    rows = []
     try:
         from core.models.trade_model import TradeModel
         rows = TradeModel().get_open_trades() or []
     except Exception:
-        rows = []
+        # DB error: purani list BACHАO (pehle [] ho jati thi -> 2s baad har
+        # tick ka SL/TP check aur price update band ho jata tha).
+        # Timestamp aadha aage badhao: har tick par retry na ho, par ticks
+        # bhi na rukein.
+        _TRADES_CACHE = (now - _TRADES_TTL / 2.0, rows)
+        return rows
     _TRADES_CACHE = (now, rows)
     return rows
 
@@ -553,9 +557,19 @@ def _trade_by_id(tid):
                 return t
         except Exception:
             continue
-    # cache stale ho sakta hai (trade abhi close hua) - force refresh ek baar
+    # cache stale ho sakta hai (trade abhi close hua) - force refresh ek baar.
+    # NOTE: purana code cache ko (0.0, []) se wipe karta tha; DB fail hone par
+    # wo khali cache hi reh jata tha aur HAR tick ka SL/TP check band ho jata
+    # tha (position ka price bhi freeze). Ab fail par purana cache bacha rehta
+    # hai, aur refresh hamesha DB se ek seedhi query se hota hai.
     global _TRADES_CACHE
-    _TRADES_CACHE = (0.0, [])
+    _prev_cache = _TRADES_CACHE
+    try:
+        from core.models.trade_model import TradeModel
+        _rows = TradeModel().get_open_trades() or []
+        _TRADES_CACHE = (_now_ts(), _rows)
+    except Exception:
+        _TRADES_CACHE = _prev_cache
     for t in _open_trades():
         try:
             if int(t.get("id") or 0) == int(tid):
