@@ -2814,6 +2814,9 @@ let _lastOpenTrdHTML = null;
         // force=true (?refresh=1) par saved result BYPASS karke naya run.
         let _savedShown=false;
         try{
+            // Ek samay par EK result: Backtest Detail kholte waqt builder ka
+            // purana result chhupao (warna do results ek ke neeche ek).
+            const _pc=document.getElementById('pos-results-card'); if(_pc)_pc.style.display='none';
             document.getElementById('bt-results').classList.remove('hidden');
             try{document.getElementById('bt-results').scrollIntoView({behavior:'smooth'});}catch(e){}
             // TURANT copy: browser-cache me is strategy ka result ho to click
@@ -3744,6 +3747,13 @@ let _lastOpenTrdHTML = null;
             posShowProgress(100,'Complete ✓');
             if(res.error){renderPosError(res);return;}
             renderPosResults(res);
+            // Purana "Backtest Detail"/saved-result block clear karo - warna
+            // naya builder result aur purana saved result ek ke neeche ek
+            // dikhte hain (do backtest results ka bhram).
+            try{
+                const _bm=document.getElementById('bt-metrics'); if(_bm)_bm.innerHTML='';
+                const _br=document.getElementById('bt-results'); if(_br)_br.classList.add('hidden');
+            }catch(e){}
         }catch(err){renderPosError(null,err&&err.message?err.message:String(err));}
         finally{
             if(ticker){clearInterval(ticker);ticker=null;}
