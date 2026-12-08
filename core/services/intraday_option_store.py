@@ -147,6 +147,129 @@ def store_underlying_bars(symbol, timeframe, candles, source="fyers"):
     return n + m
 
 
+def resample_bars(bars, minutes):
+    """1m bars -> N-minute OHLCV (5/15). Sirf real bars se; koi synthetic
+    fill nahi. Bucket ka bar_time bucket-start hota hai (5m: 09:15, 09:20…)."""
+    import datetime as _dt
+    out = []
+    cur = None
+    try:
+        seq = sorted((b for b in (bars or []) if str(b.get("trade_date") or "")),
+                     key=lambda b: (str(b.get("trade_date"))[:10], str(b.get("bar_time"))[:5]))
+    except Exception:
+        seq = list(bars or [])
+    for b in seq:
+        try:
+            hh, mm = [int(x) for x in str(b.get("bar_time"))[:5].split(":")]
+        except Exception:
+            continue
+        key = (str(b.get("trade_date"))[:10], (hh * 60 + mm) // int(minutes))
+        o = float(b.get("open_price") or 0); h = float(b.get("high_price") or 0)
+        l = float(b.get("low_price") or 0); c = float(b.get("close_price") or 0)
+        v = int(float(b.get("volume") or 0))
+        if min(o, h, l, c) <= 0:
+            continue
+        if cur is not None and cur["_k"] == key:
+            cur["high_price"] = max(cur["high_price"], h)
+            cur["low_price"] = min(cur["low_price"], l)
+            cur["close_price"] = c
+            cur["volume"] += v
+        else:
+            if cur is not None:
+                out.append(cur)
+            _m = key[1] * int(minutes)
+            cur = {"_k": key, "trade_date": key[0],
+                   "bar_time": f"{_m//60:02d}:{_m%60:02d}",
+                   "open_price": o, "high_price": h, "low_price": l,
+                   "close_price": c, "volume": v}
+    if cur is not None:
+        out.append(cur)
+    for b in out:
+        b.pop("_k", None)
+    return out
+
+
+def missing_dates(symbol, timeframe, start_ymd, end_ymd):
+    """Range ke weekday dates jo cache me nahi hain (gap-fill ke liye)."""
+    import datetime as _dt
+    try:
+        from core.services.intraday_cache import get_cached_bars as _gcb
+        have = {str(b.get("trade_date"))[:10]
+                for b in (_gcb(symbol, timeframe, start_ymd, end_ymd) or [])}
+        d0 = _dt.datetime.strptime(str(start_ymd)[:10], "%Y-%m-%d").date()
+        d1 = _dt.datetime.strptime(str(end_ymd)[:10], "%Y-%m-%d").date()
+        out = []
+        d = d0
+        while d <= d1 and len(out) < 30:
+            if d.weekday() < 5 and d.strftime("%Y-%m-%d") not in have:
+                out.append(d.strftime("%Y-%m-%d"))
+            d += _dt.timedelta(days=1)
+        return out
+    except Exception:
+        return []
+
+
+def _sync_underlying_all_tfs(client, sym, fsym, start, end):
+    """1m base ek baar fetch karke 5m/15m resample + Daily (D) alag fetch.
+    Teen alag 1m/5m/15m requests budget khaate the (Fyers 429), isliye ab
+    sirf 2 requests (1m + D) aur 5m/15m local resample."""
+    stored = 0
+    base_1m = []
+    try:
+        _r1 = client.history(fsym, str(start), str(end), "1", retries=1)
+        if _r1.get("s") == "ok":
+            base_1m = _candles_to_intraday_rows(sym, _r1.get("candles"), "1m",
+                                                "fyers_1m_spot")
+            stored += _store_intraday(sym, "1m", base_1m)
+    except Exception:
+        base_1m = []
+    for _tf, _mins in (("5m", 5), ("15m", 15)):
+        try:
+            rows = resample_bars(base_1m, _mins)
+            if rows:
+                stored += _store_intraday(sym, _tf, rows)
+                if _tf == "5m":
+                    # Legacy SPOT mirror (intraday_option_candles) - kuch purane
+                    # paths isi se spot padhte hain.
+                    try:
+                        _store([(str(sym).upper(), 0.0, "SPOT", "", "5m",
+                                 f"{b['trade_date']} {b['bar_time']}:00",
+                                 b["open_price"], b["high_price"], b["low_price"],
+                                 b["close_price"], int(b["volume"]),
+                                 "fyers_5m_spot") for b in rows])
+                    except Exception:
+                        pass
+            else:
+                # 1m na mila to seedha Fyers se wahi TF ek baar mangwao.
+                _rr = client.history(fsym, str(start), str(end),
+                                     _FYERS_RESOLUTION.get(_tf, _tf[:1]), retries=1)
+                if _rr.get("s") == "ok":
+                    stored += store_underlying_bars(sym, _tf, _rr.get("candles"),
+                                                     f"fyers_{_tf}_spot")
+        except Exception:
+            continue
+    # Daily bars (1D) - same intraday_bars table, timeframe '1d'.
+    try:
+        _rd = client.history(fsym, str(start), str(end), "D", retries=1)
+        if _rd.get("s") == "ok":
+            drows = _candles_to_intraday_rows(sym, _rd.get("candles"), "1d",
+                                              "fyers_1d_spot")
+            for b in drows:
+                b["bar_time"] = "15:15"
+            stored += _store_intraday(sym, "1d", drows)
+    except Exception:
+        pass
+    return stored
+
+
+def _store_intraday(sym, tf, rows):
+    try:
+        from core.services.intraday_cache import store_bars as _si
+        return _si(str(sym).upper(), str(tf), rows)
+    except Exception:
+        return 0
+
+
 def _client():
     from core.services.contract_pricer import _fyers_auth
     from core.services.fyers_data import FyersHistoryData
@@ -173,27 +296,19 @@ def sync_symbol(symbol, days=RETENTION_DAYS, strikes=None, max_contracts=10):
         end = _ist_now().date()
         start = end - _dt.timedelta(days=max(1, min(int(days or 30), 90)))
         fsym = _underlying_symbol(sym)
-        # 5m UNDERLYING PEHLE (spec §Persistent Store + BT ke liye sabse
-        # zaroori): pehle 1m/15m/options calls rate budget kha jate the aur
-        # 5m underlying hi miss ho jata tha -> backtest 0 trades.
+        # MULTI-TIMEFRAME UNDERLYING (1m base -> 5m/15m resample + Daily):
+        # sirf 2 Fyers requests (pehle 4 the - rate budget khatam hokar 5m
+        # underlying hi miss ho jata tha). Real bars only, koi synthetic nahi.
         _opt_res = _FYERS_RESOLUTION.get(TIMEFRAME, "5")
-        resp = client.history(fsym, str(start), str(end), _opt_res, retries=2)
-        if resp.get("s") != "ok":
-            out["error"] = str(resp.get("message") or "history failed")[:120]
-        else:
-            out["stored"] += _store(_candles_to_rows(sym, 0, "SPOT", "",
-                                                     resp.get("candles"), "fyers_5m_spot",
-                                                     timeframe=TIMEFRAME))
-        # RECORDED UNDERLYING 1m/5m/15m + recorded 5m option prints.
-        for _tf in UNDERLYING_TFS:
-            try:
-                _res = _FYERS_RESOLUTION.get(_tf, _tf)
-                _ur = client.history(fsym, str(start), str(end), _res, retries=2)
-                if _ur.get("s") == "ok":
-                    out["stored"] += store_underlying_bars(sym, _tf, _ur.get("candles"),
-                                                           f"fyers_{_tf}_spot")
-            except Exception:
-                continue
+        out["stored"] += _sync_underlying_all_tfs(client, sym, fsym, start, end)
+        # Data coverage gap: jo din abhi bhi missing hain unki jankari
+        # (fetch Fyers se hota hai; rate-limit ho to agla run resume karta hai).
+        try:
+            _miss = missing_dates(sym, "5m", str(start), str(end))
+            if _miss:
+                out["missing_5m_days"] = _miss[:15]
+        except Exception:
+            pass
         from core.services.fyers_history_sync import expiry_dates
         from core.services.symbol_resolver import _fyers_symbol
         from core.services.historical_fetcher import _fetch_nsepython_historical
@@ -296,8 +411,10 @@ def run_daily_sync(days=RETENTION_DAYS, max_symbols=5, max_contracts=6):
     """Post-market (after 15:45 IST) rolling refresh, then prune >30d.
     Bounded and exception-proof — called from a daemon thread at boot."""
     try:
-        if _ist_now().hour * 60 + _ist_now().minute < 15 * 60 + 45:
-            return {"skipped": "before 15:45 IST"}
+        # User rule: market band hone ke baad 15:35 IST se daily auto-sync
+        # (1m/5m/15m/Daily) chale taaki agle din ka data 100% tayaar ho.
+        if _ist_now().hour * 60 + _ist_now().minute < 15 * 60 + 35:
+            return {"skipped": "before 15:35 IST"}
     except Exception:
         pass
     results = []
