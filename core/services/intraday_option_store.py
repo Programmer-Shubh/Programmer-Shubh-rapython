@@ -431,13 +431,13 @@ def run_daily_sync(days=RETENTION_DAYS, max_symbols=5, max_contracts=6):
 
 
 def start_background(interval_s=86400, check_s=300):
-    """Daemon thread: wait for 15:45 IST, sync once per day, never exit."""
+    """Daemon thread: wait for 15:35 IST, sync once per day, never exit."""
     def _loop():
         while True:
             try:
                 now = _ist_now()
                 key = now.strftime("%Y-%m-%d")
-                if (now.hour * 60 + now.minute >= 15 * 60 + 45
+                if (now.hour * 60 + now.minute >= 15 * 60 + 35
                         and _LAST_SYNC.get("day") != key):
                     _LAST_SYNC["day"] = key
                     run_daily_sync()
