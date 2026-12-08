@@ -105,6 +105,7 @@ _HIST_TTL = 6 * 3600
 _SIGNAL_CACHE = {}  # (sid, today, cfghash) -> (ts, fires, why); TTL 30 min
 _SIGNAL_TTL = 1800
 _INTRA_CACHE = {}  # sym -> (ts, bars); shared across strategies
+_BARS_MISS_AT = {}  # (sym, tf) -> ts: scanner ne <25 bars diye the (45s retry gap)
 # Intraday signal freshness: pehle 15-min TTL tha — 5m candle close ke baad
 # SuperTrend signal 15 min tak evaluate hi nahi hota tha. Ab 60s: har live
 # worker cycle (60s) par fresh 5m/15m bars, real-time parity ke saath.
@@ -761,8 +762,21 @@ def _fetch_live_bars_uncached(sym, tf, today):
         except Exception:
             _hist = []
         if not _hist or len(_hist) < 25:
-            from core.services.scanner import OptionScanner
-            _hist = OptionScanner()._fetch_intraday_bars(sym, tf) or []
+            # Negative cache (45s): scanner REST kai baar 10s+ leta hai aur
+            # <25 bars par har cycle dobara try karne se strategy 15s timeout
+            # ho jati thi (finnifty ce buy). Kuch nahi mila to 45s chup raho,
+            # phir dobara try.
+            _miss_key = (sym, tf)
+            _miss_at = _BARS_MISS_AT.get(_miss_key, 0)
+            if time.time() - float(_miss_at or 0) < 45:
+                _hist = _hist or []
+            else:
+                from core.services.scanner import OptionScanner
+                _hist = OptionScanner()._fetch_intraday_bars(sym, tf) or []
+                if len(_hist) < 25:
+                    _BARS_MISS_AT[_miss_key] = time.time()
+                else:
+                    _BARS_MISS_AT.pop(_miss_key, None)
         # NEVER cache an empty result in the 60s intra-cache: one provider
         # failure used to make every strategy report "no fresh bars" for 60s.
         if _hist and len(_hist) >= 25:

@@ -525,6 +525,31 @@ def test_validate_drawdown_cumulative_curve():
     assert not any("drawdown mismatch" in f for f in (v.get("failed") or [])), v
 
 
+def test_scan_proxy_nearest_strike_when_exact_missing(monkeypatch):
+    """Exact strike ka DB print na ho to nearest strike ka close proxy
+    (sirf signal detection) - warna entries no_real_option_premium se skip
+    ho jati thin."""
+    from core.models.database import Database
+    from core.services.backtest_engine import BacktestEngine
+    eng = BacktestEngine(is_live=False)
+    eng._skip_db = True
+    eng._live_signal_scan = True
+    eng._scan_from_date = "2026-12-08"
+    eng._allow_live_premium = False
+    eng.bt_symbol = "NIFTY"
+    eng.bt_expiry = "2026-12-15"
+    eng._lakehouse_premium = lambda *a, **k: None
+    eng._db_premium = lambda *a, **k: None
+
+    def _fetch(q, p=None):
+        if "ABS(strike_price-?)" in q:
+            return {"close_price": 111.0}
+        return None   # exact strike ka koi print nahi
+
+    monkeypatch.setattr(Database.get_instance(), "fetch_one", _fetch)
+    assert eng._entry_premium("2026-12-08", 25850, 25850, "PE") == 111.0
+
+
 def test_nearest_weekly_expiry_two_day_roll():
     """2-day roll: expiry bar-date ke 2 din ke andar ho to next weekly."""
     from core.services.backtest_engine import BacktestEngine

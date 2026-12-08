@@ -3813,12 +3813,23 @@ class BacktestEngine:
             # nahi lagta.
             try:
                 from core.models.database import Database as _DBp
+                # Pehle EXACT strike/expiry ka latest print, warna nearest
+                # strike (same option type) - warna ek hi strike na hone par
+                # saari entries "no_real_option_premium" se skip ho jati
+                # thin. Proxy sirf signal detection ke liye hai.
                 _rowp = _DBp.get_instance().fetch_one(
                     "SELECT close_price FROM bhavcopy_data WHERE symbol=?"
                     " AND strike_price=? AND option_type=? AND trade_date<?"
                     " AND close_price>0 ORDER BY trade_date DESC LIMIT 1",
                     [self.bt_symbol, float(strike or 0),
                      str(option_type or "").upper(), str(date)[:10]])
+                if not _rowp or float(_rowp.get("close_price") or 0) <= 0:
+                    _rowp = _DBp.get_instance().fetch_one(
+                        "SELECT close_price FROM bhavcopy_data WHERE symbol=?"
+                        " AND option_type=? AND trade_date<? AND close_price>0"
+                        " ORDER BY ABS(strike_price-?), trade_date DESC LIMIT 1",
+                        [self.bt_symbol, str(option_type or "").upper(),
+                         str(date)[:10], float(strike or 0)])
                 if _rowp and float(_rowp.get("close_price") or 0) > 0:
                     val = float(_rowp["close_price"])
                     _hit("prevclose_proxy")
@@ -3874,6 +3885,15 @@ class BacktestEngine:
                     _emap3 = _chain3.get(_expk) or {}
                     _row3 = (_emap3.get(float(strike or 0))
                              or _emap3.get(int(float(strike or 0))) or {})
+                    if not _row3 and _emap3:
+                        # Nearest strike fallback (scan only) - exact strike
+                        # chain me na ho to bhi signal detect ho.
+                        try:
+                            _k_near = min(_emap3.keys(),
+                                          key=lambda _kk: abs(float(_kk) - float(strike or 0)))
+                            _row3 = _emap3.get(_k_near) or {}
+                        except Exception:
+                            _row3 = {}
                     _v3 = _row3.get(_opt3)
                     if _v3 and float(_v3) > 0:
                         val = float(_v3)
