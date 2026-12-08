@@ -293,6 +293,8 @@ def test_scan_premium_auto_selects_weekly_expiry(monkeypatch):
     eng._lakehouse_premium = fake_lake
     eng._db_premium = lambda *a, **k: None
     eng._live_contract_cached = lambda *a, **k: None
+    from core.models.database import Database as _DBt3
+    monkeypatch.setattr(_DBt3.get_instance(), "fetch_one", lambda q, p=None: None)
     assert eng._entry_premium("2026-12-07", 28623, 28600, "CE") == 555.0
     assert seen[0] is None and "2026-12-15" in seen, seen
 

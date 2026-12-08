@@ -3769,6 +3769,34 @@ class BacktestEngine:
             except Exception:
                 pass
 
+        if bool(getattr(self, "_live_signal_scan", False)):
+            # SCAN FAST PATH SABSE PEHLE: ek SQL lookup. Lakehouse/chain/live
+            # tiers per-contract seconds lete hain (12s budget) aur worker
+            # 15s timeout ho jata tha. Proxy sirf SIGNAL DETECTION ke liye
+            # hai - asli order pricing _execute_legs me exact live LTP par.
+            try:
+                from core.models.database import Database as _DBp0
+                _rowp0 = _DBp0.get_instance().fetch_one(
+                    "SELECT close_price FROM bhavcopy_data WHERE symbol=?"
+                    " AND strike_price=? AND option_type=? AND trade_date<?"
+                    " AND close_price>0 ORDER BY trade_date DESC LIMIT 1",
+                    [self.bt_symbol, float(strike or 0),
+                     str(option_type or "").upper(), str(date)[:10]])
+                if not _rowp0 or float(_rowp0.get("close_price") or 0) <= 0:
+                    _rowp0 = _DBp0.get_instance().fetch_one(
+                        "SELECT close_price FROM bhavcopy_data WHERE symbol=?"
+                        " AND option_type=? AND trade_date<? AND close_price>0"
+                        " ORDER BY ABS(strike_price-?), trade_date DESC LIMIT 1",
+                        [self.bt_symbol, str(option_type or "").upper(),
+                         str(date)[:10], float(strike or 0)])
+                if _rowp0 and float(_rowp0.get("close_price") or 0) > 0:
+                    val = float(_rowp0["close_price"])
+                    _hit("prevclose_proxy")
+                    _memo[_mk] = val
+                    return val
+            except Exception:
+                pass
+
         try:
             val = self._lakehouse_premium(date, strike, option_type,
                                           anchor_exp=anchor_exp)
@@ -3800,39 +3828,6 @@ class BacktestEngine:
                                        for_exit=(str(side) == "c"))
                 if val and float(val) > 0:
                     _hit("db")
-            except Exception:
-                val = None
-        if not val and bool(getattr(self, "_live_signal_scan", False)):
-            # SCAN-ONLY prev-close proxy (FAST DB hit, live tiers se PEHLE):
-            # live tiers har contract par seconds lete hain (12s budget x
-            # strikes) aur engine 15s deadline hit karke timeout ho jata
-            # tha. Pichle trading day ka isi strike/opt ka DB close sirf
-            # SIGNAL DETECTION ke liye hai - asli order pricing
-            # _execute_legs me exact live LTP par hi hoti hai; proxy kabhi
-            # order price nahi banta, live price na mile to order honestly
-            # nahi lagta.
-            try:
-                from core.models.database import Database as _DBp
-                # Pehle EXACT strike/expiry ka latest print, warna nearest
-                # strike (same option type) - warna ek hi strike na hone par
-                # saari entries "no_real_option_premium" se skip ho jati
-                # thin. Proxy sirf signal detection ke liye hai.
-                _rowp = _DBp.get_instance().fetch_one(
-                    "SELECT close_price FROM bhavcopy_data WHERE symbol=?"
-                    " AND strike_price=? AND option_type=? AND trade_date<?"
-                    " AND close_price>0 ORDER BY trade_date DESC LIMIT 1",
-                    [self.bt_symbol, float(strike or 0),
-                     str(option_type or "").upper(), str(date)[:10]])
-                if not _rowp or float(_rowp.get("close_price") or 0) <= 0:
-                    _rowp = _DBp.get_instance().fetch_one(
-                        "SELECT close_price FROM bhavcopy_data WHERE symbol=?"
-                        " AND option_type=? AND trade_date<? AND close_price>0"
-                        " ORDER BY ABS(strike_price-?), trade_date DESC LIMIT 1",
-                        [self.bt_symbol, str(option_type or "").upper(),
-                         str(date)[:10], float(strike or 0)])
-                if _rowp and float(_rowp.get("close_price") or 0) > 0:
-                    val = float(_rowp["close_price"])
-                    _hit("prevclose_proxy")
             except Exception:
                 val = None
         if not val and bool(getattr(self, "_allow_live_premium", False)):
