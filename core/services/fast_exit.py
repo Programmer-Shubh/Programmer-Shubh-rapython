@@ -649,6 +649,11 @@ def _on_message(message):
             t = _trade_by_id(tid)
             if not t:
                 continue
+            # Open Positions table ko REAL tick se update karo (1.5s auto
+            # refresh isi cache se paint hota hai). Pehle yahan kuch nahi
+            # likha jata tha -> current price hamesha entry par atka dikhta
+            # tha (₹0.00 P&L) chahe WS tick aa raha ho.
+            _cache_tick_premium(t, v)
             kind, payload = _evaluate_and_exit(t, v, "broker")
             if kind == "closed" and payload:
                 _WS["exits"] = int(_WS.get("exits") or 0) + 1
@@ -660,6 +665,25 @@ def _on_message(message):
                     pass
     except Exception as e:
         _WS["last_error"] = f"tick: {e}"[:160]
+
+
+def _cache_tick_premium(t, v):
+    """WS tick ka real LTP TradeModel ke premium cache me likho.
+
+    Key EXACT wahi format jo get_open_positions_cached() padhta hai
+    (symbol_optiontype_strike_expiry), warna lookup miss ho jata hai.
+    """
+    try:
+        from core.models.trade_model import TradeModel as _TMt
+        _key = (f"{t.get('symbol')}_{t.get('option_type')}_"
+                f"{float(t.get('strike_price'))}_{t.get('expiry_date') or ''}")
+        _val = float(v)
+        if _val > 0:
+            _TMt._last_premiums[_key] = _val
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def _ws_index_symbols():
