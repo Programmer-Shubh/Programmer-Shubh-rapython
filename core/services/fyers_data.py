@@ -243,10 +243,11 @@ class FyersHistoryData:
                 # aur time khaata hai (Fyers limit bhi nahi khulti).
                 return {"s": "error", "code": "", "_net": True,
                         "message": str(resp.get("message") or "network fail")[:200]}
-            if attempt == retries:
-                return {"s": "error", "code": code, "message": str(resp.get("message") or json.dumps(resp)[:200])}
-            last_err = str(resp.get("message") or code)
-            time.sleep(0.6 * attempt)
+            # Sirf 429 retry hota hai (upar handle); baaki har error terminal
+            # hai. Pehle non-JSON 200/HTML block page 3 baar retry hota tha
+            # (har attempt ~24s) -> 60s+ hang -> Render 502.
+            return {"s": "error", "code": code,
+                    "message": str(resp.get("message") or json.dumps(resp)[:200])}
         return {"s": "error", "message": last_err[:200]}
 
     @staticmethod
