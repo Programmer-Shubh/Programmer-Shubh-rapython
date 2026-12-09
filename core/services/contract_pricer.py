@@ -265,7 +265,15 @@ def _broker_cfg(name):
                         for k, e in (("app_id", "RATRADE_FYERS_APP_ID"),
                                      ("secret", "RATRADE_FYERS_SECRET"),
                                      ("redirect_uri", "RATRADE_FYERS_REDIRECT_URI"),
-                                     ("pin", "RATRADE_FYERS_PIN")):
+                                     ("pin", "RATRADE_FYERS_PIN"),
+                                     # Token/env fallback: redeploy ke baad DB row
+                                     # se token gayab ho to WS/orders dead nahi
+                                     # hote - env me token ho to wahi use hota hai
+                                     # (DB value hamesha priority par rehti hai).
+                                     ("access_token", "RATRADE_FYERS_ACCESS_TOKEN"),
+                                     ("refresh_token", "RATRADE_FYERS_REFRESH_TOKEN"),
+                                     ("fy_id", "RATRADE_FYERS_FY_ID"),
+                                     ("totp_secret", "RATRADE_FYERS_TOTP_SECRET")):
                             if os.environ.get(e):
                                 _seeds[k] = os.environ[e]
                     elif name == "angel":

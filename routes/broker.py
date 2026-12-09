@@ -1058,8 +1058,14 @@ async def fyers_selftest():
     """Diagnosis: auto-login ke liye kya-kya creds hain/kami + LIVE ek
     auto-login attempt (safal ho to naya token DB me save). Yahan exact
     error dikhega - TOTP galat/PIN galat/network - guess nahi karna."""
-    cfg = _get_config("fyers") or {}
-    from core.services.fyers_auto_login import missing_creds, auto_login
+    try:
+        cfg = _get_config("fyers") or {}
+    except Exception as e:
+        return {"error": f"config read fail: {str(e)[:180]}"}
+    try:
+        from core.services.fyers_auto_login import missing_creds, auto_login
+    except Exception as e:
+        return {"error": f"auto-login module load fail: {str(e)[:180]}"}
     out = {
         "missing_creds": missing_creds(cfg),
         "has_field": {k: bool(str(cfg.get(k) or "").strip())
@@ -1071,7 +1077,12 @@ async def fyers_selftest():
                    "pin_len": len(str(cfg.get("pin") or "").strip())},
     }
     if not out["missing_creds"]:
-        r = await auto_login(cfg)
+        try:
+            r = await auto_login(cfg)
+        except Exception as e:
+            out["autologin"] = {"success": False,
+                                "error": f"auto-login crash: {str(e)[:250]}"}
+            return out
         out["autologin"] = {"success": bool(r.get("success")),
                             "error": str(r.get("error") or "")[:300]}
         if r.get("success") and r.get("access_token"):
@@ -1224,53 +1235,56 @@ def sync_historical_status():
 async def refresh_tokens():
     results = {}
     for key in BROKER_ORDER:
-        config = _get_config(key)
-        if not config:
-            results[key] = {"success": False, "error": "Not configured"}
-            continue
-        if key == "fyers":
-            fy = _fyers_client(config)
-            if not fy.refresh_token:
-                results[key] = {"success": False, "error": "No refresh token - OAuth login again"}
-                continue
-            result = await fy.refresh_access_token()
-            if result["success"]:
-                config["access_token"] = fy.access_token
-                if fy.refresh_token:
-                    config["refresh_token"] = fy.refresh_token
-                _save_config("fyers", config)
-                results[key] = {"success": True, "message": "Token refreshed"}
-            elif result.get("sebi_disabled") or _is_sebi_refresh_error(result.get("error")):
-                # Fyers ne refresh-token API band ki hai (SEBI guideline) -
-                # ab seedhe HEADLESS AUTO-LOGIN (TOTP+PIN) try karo.
-                try:
-
-                    from core.services.fyers_auto_login import auto_login as _al
-                    _alr = await _al(config)
-                    if _alr.get("success") and _alr.get("access_token"):
-                        config["access_token"] = _alr["access_token"]
-                        if _alr.get("refresh_token"):
-                            config["refresh_token"] = _alr["refresh_token"]
-                        _save_config("fyers", config)
-                        results[key] = {"success": True,
-                                        "message": "AUTO-LOGIN ok (TOTP+PIN) — daily naya token, login ki zaroorat nahi"}
-                    else:
-                        results[key] = {"success": False,
-                                        "error": (f"Refresh SEBI-blocked + AUTO-LOGIN fail: "
-                                                  f"{str(_alr.get('error') or '')[:180]}. "
-                                                  f"fy_id/totp_secret/pin Fyers card me bharo.")}
-                except Exception as _ex:
-                    results[key] = {"success": False,
-                                    "error": f"Refresh SEBI-blocked, auto-login crash: {str(_ex)[:120]}"}
-            else:
-                results[key] = {"success": False, "error": result["error"]}
-        elif key == "angel":
-            # OAuth mode: access_token exists but no password
-            if config.get("access_token") and not config.get("password"):
-                results[key] = {"success": True, "message": "Token cached (OAuth mode)"}
-            else:
-                results[key] = {"success": bool(config.get("access_token")), "message": "Tokens cached"}
+        try:
+            results[key] = await _refresh_one(key)
+        except Exception as e:
+            results[key] = {"success": False,
+                            "error": f"refresh crash: {str(e)[:150]}"}
     return {"success": True, "results": results}
+
+
+async def _refresh_one(key):
+    config = _get_config(key)
+    if not config:
+        return {"success": False, "error": "Not configured"}
+    if key == "fyers":
+        fy = _fyers_client(config)
+        if not fy.refresh_token:
+            return {"success": False, "error": "No refresh token - OAuth login again"}
+        result = await fy.refresh_access_token()
+        if result["success"]:
+            config["access_token"] = fy.access_token
+            if fy.refresh_token:
+                config["refresh_token"] = fy.refresh_token
+            _save_config("fyers", config)
+            return {"success": True, "message": "Token refreshed"}
+        if result.get("sebi_disabled") or _is_sebi_refresh_error(result.get("error")):
+            # Fyers ne refresh-token API band ki hai (SEBI guideline) -
+            # ab seedhe HEADLESS AUTO-LOGIN (TOTP+PIN) try karo.
+            try:
+                from core.services.fyers_auto_login import auto_login as _al
+                _alr = await _al(config)
+                if _alr.get("success") and _alr.get("access_token"):
+                    config["access_token"] = _alr["access_token"]
+                    if _alr.get("refresh_token"):
+                        config["refresh_token"] = _alr["refresh_token"]
+                    _save_config("fyers", config)
+                    return {"success": True,
+                            "message": "AUTO-LOGIN ok (TOTP+PIN) — daily naya token, login ki zaroorat nahi"}
+                return {"success": False,
+                        "error": (f"Refresh SEBI-blocked + AUTO-LOGIN fail: "
+                                  f"{str(_alr.get('error') or '')[:180]}. "
+                                  f"fy_id/totp_secret/pin Fyers card me bharo.")}
+            except Exception as _ex:
+                return {"success": False,
+                        "error": f"Refresh SEBI-blocked, auto-login crash: {str(_ex)[:120]}"}
+        return {"success": False, "error": result["error"]}
+    if key == "angel":
+        # OAuth mode: access_token exists but no password
+        if config.get("access_token") and not config.get("password"):
+            return {"success": True, "message": "Token cached (OAuth mode)"}
+        return {"success": bool(config.get("access_token")), "message": "Tokens cached"}
+    return {"success": False, "error": "no refresh flow"}
 
 
 _TOKEN_CHECK_TS = {}
@@ -1283,8 +1297,17 @@ async def token_status():
     never shows 'Connected' for an expired token."""
     import time as _tt
     status = {}
-    for key in BROKER_DEFAULTS:
-        config = _get_config(key)
+    try:
+        _keys = list(BROKER_DEFAULTS)
+    except Exception as e:
+        return {"success": False, "status": {}, "error": str(e)[:200]}
+    for key in _keys:
+        try:
+            config = _get_config(key)
+        except Exception as e:
+            status[key] = {"valid": False, "expires_at": "",
+                           "detail": f"config error: {str(e)[:120]}"}
+            continue
         tok = str(config.get("access_token", "") or "")
         if not (tok and not tok.startswith(("SIM-", "ANG-"))):
             status[key] = {"valid": False, "expires_at": "", "detail": "not connected"}

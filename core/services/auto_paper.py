@@ -684,21 +684,50 @@ _LIVE_MAX_BARS = 100
 # KABHI evaluate nahi hote the (intraday paper entry miss). Ab rule simple hai:
 # naya closed bar aaya -> ek baar evaluate; wahi bar -> waiting. Phase-free.
 _LIVE_EVAL_BAR = {}
+# (sid, tf) -> timestamp jab wahi bar aakhri baar evaluate hua. Safety net:
+# bar STALE ho (WS down / builder ruk jaye) to bhi 15 min baad dobara evaluate
+# hoga - warna ek hi purana bar hamesha "already evaluated" hokar saari
+# strategies permanently dead ho jati thin (aaj: 2 PM ke baad 0 trades).
+_LIVE_EVAL_TS = {}
+_LIVE_STALE_REEVAL_S = 900
 
 
-def _live_latest_bar(symbol, tf):
-    """Latest CLOSED bar ka stable key (date + bar_time), ya "" jab builder
-    ke paas bars na hon (tab caller purane behavior se evaluate karega)."""
+def _live_latest_bar(symbol, tf, today=None, cycle_cache=None):
+    """Latest CLOSED bar ka stable key (date + bar_time), ya "" jab koi
+    fresh bar na ho (tab caller purane behavior se evaluate karega).
+
+    IMPORTANT: bars wahi use karta hai jo engine isi cycle me dekhne wala hai
+    (per-cycle cache = WS builder + persisted store + scanner REST merge).
+    Pehle sirf WS builder dekha jata tha: WS down hote hi last bar freeze ho
+    jata tha aur har strategy hamesha "already evaluated" skip ho jati thi.
+    Na-fresh (purane din ka) bar par bhi "" - purana bar kabhi gate band
+    nahi karega."""
+    _bars = None
     try:
-        from core.services.live_candle_builder import get_bars as _gb_lv
-        _bb = _gb_lv(symbol, tf, max_bars=2) or []
-        if _bb:
-            _lb = _bb[-1] or {}
-            return (str(_lb.get("trade_date") or "") + " "
-                    + str(_lb.get("bar_time") or "")).strip()
+        if cycle_cache is not None and today:
+            _c = cycle_cache.get(("bars", str(symbol or "").upper(), str(tf or "5m").lower()))
+            if _c:
+                _bars = list(_c)
+    except Exception:
+        _bars = None
+    if _bars is None:
+        try:
+            from core.services.live_candle_builder import get_bars as _gb_lv
+            _bars = _gb_lv(symbol, tf, max_bars=3) or []
+        except Exception:
+            _bars = []
+    try:
+        from utils.helpers import drop_forming_bars as _dfb
+        _bars = _dfb(_bars or [], tf)
     except Exception:
         pass
-    return ""
+    if not _bars:
+        return ""
+    _lb = _bars[-1] or {}
+    _d = str(_lb.get("trade_date") or "")[:10]
+    if today and _d != str(today)[:10]:
+        return ""
+    return (_d + " " + str(_lb.get("bar_time") or "")).strip()
 
 
 def _bar_key(b):
@@ -1821,14 +1850,18 @@ def live_signal_pass(min_interval=240):
                 # window worker phase par depend tha: start-offset 46-59s ho
                 # to 5m strategy kabhi evaluate hi nahi hoti thi). Ab: naya
                 # closed bar -> evaluate ek baar; wahi bar -> waiting.
-                # Builder bars na hon (cold cache) to gate skip karke purane
-                # behavior se evaluate karo (_intraday_signal khud bars
-                # fetch/cache se lata hai).
-                _latest_bar = _live_latest_bar(_s.get("symbol"), _tf)
+                # Bar key ENGINE ke bars se (WS + persisted + REST merge) aur
+                # sirf AAJ ka bar gate band kar sakta hai; stale bar par
+                # 15 min baad force re-eval (permanent deadlock nahi).
+                _latest_bar = _live_latest_bar(_s.get("symbol"), _tf,
+                                               today=_today_lv,
+                                               cycle_cache=_cycle_cache)
                 _bar_key = (_s.get("id"), _tf)
                 if _latest_bar:
                     with _LOCK:
-                        _seen = _LIVE_EVAL_BAR.get(_bar_key) == _latest_bar
+                        _seen = (_LIVE_EVAL_BAR.get(_bar_key) == _latest_bar
+                                 and time.time() - float(_LIVE_EVAL_TS.get(_bar_key) or 0)
+                                 < _LIVE_STALE_REEVAL_S)
                     if _seen:
                         return {"placed": [], "notes": [f"{_tf} latest closed bar already evaluated - waiting for next bar"],
                                 "_waiting": True, "_eval_ms": 0}
@@ -1858,6 +1891,7 @@ def live_signal_pass(min_interval=240):
                 if _latest_bar and not _timed_out:
                     with _LOCK:
                         _LIVE_EVAL_BAR[_bar_key] = _latest_bar
+                        _LIVE_EVAL_TS[_bar_key] = time.time()
                 try:
                     _res["_eval_ms"] = int((time.time() - _t0) * 1000)
                 except Exception:
@@ -1869,6 +1903,7 @@ def live_signal_pass(min_interval=240):
         try:
             import concurrent.futures as _cf_lv
             _srows = list(rows or [])
+            _today_lv = _ist_today()
             with _cf_lv.ThreadPoolExecutor(max_workers=max(4, min(8, len(_srows) or 4))) as _ex_lv:
                 for _s, r in zip(_srows, _ex_lv.map(_one_live, _srows)):
                     _pl = r.get("placed", [])

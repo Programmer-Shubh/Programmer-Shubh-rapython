@@ -1,4 +1,4 @@
-"""Live-worker bar dedupe (phase-free fix):
+﻿"""Live-worker bar dedupe (phase-free fix):
 
 Purana gate `bar_close_ready` sirf bar-close ke 1-45s window me True hota
 tha. Live-worker har 60s par uth-ta hai, isliye worker ki phase 46-59s par
@@ -27,6 +27,10 @@ def _setup(monkeypatch, bars_holder, calls):
     monkeypatch.setattr(db, "fetch_all", lambda q, p=None: [ROW])
     monkeypatch.setattr(lcb, "get_bars",
                         lambda sym, tf, max_bars=120: list(bars_holder["bars"]))
+    # Engine isi cycle me yahi bars dekhega - gate bhi inhi par (WS + store +
+    # scanner merge ka deterministic substitute).
+    monkeypatch.setattr(ap, "_fetch_live_bars",
+                        lambda sym, tf, today, cycle_cache=None: [dict(b) for b in bars_holder["bars"]])
     monkeypatch.setattr(ap, "_ap_log", lambda *a, **k: None)
     monkeypatch.setattr(ap, "_persist_worker_state", lambda: None)
 
@@ -35,14 +39,24 @@ def _setup(monkeypatch, bars_holder, calls):
         return {"placed": [], "notes": ["no signal"]}
 
     monkeypatch.setattr(ap, "place_for_strategy", fake_place)
-    ap._LIVE_EVAL_BAR.pop((SID, "5m"), None)
+    _clear(ap)
     return ap
 
 
-def _bar(hhmm):
-    return {"trade_date": "2026-12-07", "bar_time": hhmm,
+def _today_ist():
+    import datetime as _dt
+    return (_dt.datetime.utcnow() + _dt.timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
+
+
+def _bar(hhmm, day=None):
+    return {"trade_date": day or _today_ist(), "bar_time": hhmm,
             "open_price": 26000, "high_price": 26010, "low_price": 25990,
             "close_price": 26005, "volume": 100}
+
+
+def _clear(ap):
+    ap._LIVE_EVAL_BAR.pop((SID, "5m"), None)
+    ap._LIVE_EVAL_TS.pop((SID, "5m"), None)
 
 
 def test_same_bar_evaluated_once_new_bar_reevaluates(monkeypatch):
@@ -60,7 +74,7 @@ def test_same_bar_evaluated_once_new_bar_reevaluates(monkeypatch):
         ap.live_signal_pass()
         assert len(calls) == 2, calls
     finally:
-        ap._LIVE_EVAL_BAR.pop((SID, "5m"), None)
+        _clear(ap)
 
 
 def test_no_builder_bars_falls_back_to_evaluate(monkeypatch):
@@ -73,7 +87,7 @@ def test_no_builder_bars_falls_back_to_evaluate(monkeypatch):
         ap.live_signal_pass()
         assert len(calls) == 1, calls
     finally:
-        ap._LIVE_EVAL_BAR.pop((SID, "5m"), None)
+        _clear(ap)
 
 
 def test_timeout_bar_not_marked_retries_next_pass(monkeypatch):
@@ -97,4 +111,40 @@ def test_timeout_bar_not_marked_retries_next_pass(monkeypatch):
         assert ap._LIVE_EVAL_BAR.get((SID, "5m")) is None
         assert len(calls) >= 1
     finally:
-        ap._LIVE_EVAL_BAR.pop((SID, "5m"), None)
+        _clear(ap)
+
+
+def test_stale_yesterday_bar_never_blocks(monkeypatch):
+    """WS down -> builder ka last bar kal ka ho jata hai. Purana code usi bar
+    par hamesha 'already evaluated' return karta tha => poora din 0 trades.
+    Ab purana din ka bar gate band nahi kar sakta: har pass evaluate."""
+    calls = []
+    holder = {"bars": [_bar("15:20", day="2026-12-08"),
+                       _bar("15:25", day="2026-12-08")]}
+    ap = _setup(monkeypatch, holder, calls)
+    try:
+        ap.live_signal_pass()
+        ap.live_signal_pass()
+        assert len(calls) == 2, calls
+    finally:
+        _clear(ap)
+
+
+def test_stuck_bar_reevaluates_after_stale_window(monkeypatch):
+    """Wahi bar 15 min se zyada atka rahe to force re-eval (permanent
+    deadlock nahi) - jaise WS/persisted data freeze ho jaye."""
+    import time as _t
+    calls = []
+    holder = {"bars": [_bar("09:20")]}
+    ap = _setup(monkeypatch, holder, calls)
+    monkeypatch.setattr(ap, "_LIVE_STALE_REEVAL_S", 0.1)
+    try:
+        ap.live_signal_pass()
+        assert len(calls) == 1, calls
+        ap.live_signal_pass()
+        assert len(calls) == 1, calls    # fresh eval -> dedupe
+        _t.sleep(0.2)
+        ap.live_signal_pass()
+        assert len(calls) == 2, calls    # stale -> force re-eval
+    finally:
+        _clear(ap)
