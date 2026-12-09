@@ -3830,14 +3830,26 @@ class BacktestEngine:
                     _hit("db")
             except Exception:
                 val = None
-        if not val and bool(getattr(self, "_allow_live_premium", False)):
+        # LIVE-MISS CACHE (scan): ek contract ka live price ek run me ek hi
+        # baar try hota hai. Pehle har date par wahi contract (33 baar)
+        # chain/pricer se dobara mangwaya jata tha - SENSEX scan 15s timeout
+        # ka bada hissa. Fail hua to usi contract par live tiers skip (SQL/
+        # lakehouse/db tiers har date par fir bhi chalte hain).
+        _live_miss = getattr(self, "_scan_live_miss", None)
+        if _live_miss is None:
+            _live_miss = set()
+            self._scan_live_miss = _live_miss
+        _ck = (float(strike or 0), str(option_type or "").upper(),
+               str(side or "e"))
+        _live_ok = bool(getattr(self, "_allow_live_premium", False)) and _ck not in _live_miss
+        if not val and _live_ok:
             try:
                 val = self._live_contract_cached(strike, option_type, side)
                 if val and float(val) > 0:
                     _hit("live")
             except Exception:
                 val = None
-        if not val and bool(getattr(self, "_allow_live_premium", False)):
+        if not val and _live_ok:
             # EXPIRY AUTO-SELECT (live): bt_expiry (monthly 29th) par miss
             # ho to demand mat karo - nearest available expiry auto lo:
             # weekly (2-day roll ke saath) pehle, phir engine calendar
@@ -3864,7 +3876,7 @@ class BacktestEngine:
                             break
             except Exception:
                 val = None
-        if not val and bool(getattr(self, "_allow_live_premium", False)):
+        if not val and _live_ok:
             # Chain-map fallback (scan only): NSE proxy chain me jo expiry
             # उपलब्ध ho (aksar sirf nearest weekly), usi ka असली LTP lo.
             # FINNIFTY par engine _expiry_for_date bhi monthly deta hai,
@@ -3896,7 +3908,7 @@ class BacktestEngine:
                         break
             except Exception:
                 val = None
-        if not val and bool(getattr(self, "_allow_live_premium", False)):
+        if not val and _live_ok:
             # Aakhri scan fallback: expiry khaali = pricer nearest contract
             # (Fyers broker-quote) try karega - yehi path live chain page
             # par kaam karta hai jab monthly-expiry fetch miss hota hai.
@@ -3920,6 +3932,8 @@ class BacktestEngine:
             val = float(val) if val and float(val) > 0 else None
         except Exception:
             val = None
+        if not val and _live_ok:
+            _live_miss.add(_ck)
         _memo[_mk] = val
         return val
 

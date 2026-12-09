@@ -271,6 +271,39 @@ def test_scan_premium_chain_map_fallback(monkeypatch):
     assert eng._entry_premium("2026-12-07", 28623, 28600, "PE") == 402.0
 
 
+def test_scan_live_miss_cached_per_contract(monkeypatch):
+    """Ek contract ka live price poore scan run me sirf EK baar try hota hai.
+    Pehle har date par wahi contract chain/pricer se dobara mangwaya jata
+    tha (33 baar) - SENSEX scan 15s timeout ka bada hissa."""
+    from core.services.backtest_engine import BacktestEngine
+    import core.services.contract_pricer as cp
+    import core.services.free_data as fd
+    from core.models.database import Database as _DBt
+    eng = BacktestEngine(is_live=False)
+    eng._skip_db = True
+    eng._live_signal_scan = True
+    eng._scan_from_date = "2026-12-07"
+    eng._allow_live_premium = True
+    eng.bt_symbol = "SENSEX"
+    eng.bt_expiry = "2026-12-10"
+    eng._lakehouse_premium = lambda *a, **k: None
+    eng._db_premium = lambda *a, **k: None
+    calls = []
+
+    def _no_live(*a, **k):
+        calls.append(a)
+        return None
+
+    eng._live_contract_cached = _no_live
+    eng._expiry_for_date = lambda d: "2026-12-10"
+    monkeypatch.setattr(_DBt.get_instance(), "fetch_one", lambda q, p=None: None)
+    monkeypatch.setattr(cp, "get_contract_ltps", lambda *a, **k: {})
+    monkeypatch.setattr(fd, "fetch_nse_option_chain", lambda sym: {})
+    for d in ("2026-12-07", "2026-12-04", "2026-12-03"):
+        assert eng._scan_premium(d, 85000, "CE") is None
+    assert len(calls) == 1, calls
+
+
 def test_scan_premium_auto_selects_weekly_expiry(monkeypatch):
     """Expiry auto-select: saved monthly expiry (29th) par recorded print
     na mile to scan nearest WEEKLY expiry (2-day roll ke baad wala bada
