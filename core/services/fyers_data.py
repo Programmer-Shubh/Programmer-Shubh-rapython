@@ -211,10 +211,10 @@ class FyersHistoryData:
                 if "invalid symbol" in str(resp.get("message") or "").lower():
                     return {"s": "error", "code": str(resp.get("code") or "-300"),
                             "message": str(resp.get("message") or "Invalid symbol provided")[:200]}
-                # SDK fallback sirf tab jab server ne HTTP jawab diya ho
-                # (older/newer base URL issue). Network timeout par SDK bhi
-                # usi host par atkega - 3rd hang avoid karo.
-                if not resp.get("_net"):
+                # SDK fallback SIRF 404 (base URL mismatch) par. SDK apna
+                # timeout khud rakhta hai - 429/403/network par use call karna
+                # sirf minute-long hang tha (502 gateway tak).
+                if str(resp.get("code") or "") == "404":
                     try:
                         alt = self._sdk_history(payload)
                         if isinstance(alt, dict) and alt.get("s") == "ok":
