@@ -57,6 +57,7 @@ def _bar(hhmm, day=None):
 def _clear(ap):
     ap._LIVE_EVAL_BAR.pop((SID, "5m"), None)
     ap._LIVE_EVAL_TS.pop((SID, "5m"), None)
+    ap._LIVE_RUNNING.discard(SID)
 
 
 def test_same_bar_evaluated_once_new_bar_reevaluates(monkeypatch):

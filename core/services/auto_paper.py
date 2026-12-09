@@ -690,6 +690,11 @@ _LIVE_EVAL_BAR = {}
 # strategies permanently dead ho jati thin (aaj: 2 PM ke baad 0 trades).
 _LIVE_EVAL_TS = {}
 _LIVE_STALE_REEVAL_S = 900
+# Abhi chal rahe per-strategy evaluations. Timeout ke baad thread turant
+# nahi marti (network call chal rahi hoti hai) - overlap na hone do, warna
+# har 60s ek naya thread usi strategy par stack hota jata hai aur sab slow
+# ho jata hai.
+_LIVE_RUNNING = set()
 
 
 def _live_latest_bar(symbol, tf, today=None, cycle_cache=None):
@@ -825,30 +830,39 @@ def _fetch_live_bars(sym, tf, today, cycle_cache=None):
     sirf EK baar fetch hoga - NIFTY ki 3 strategies teenon wahi bars use
     karengi. Har caller ko dict-copies milti hain (engine mutation se
     dusri strategies ke bars kharab nahi honge). Cache na ho to seedha
-    uncached fetch (manual/daily path bilkul pehle jaisa)."""
+    uncached fetch (manual/daily path bilkul pehle jaisa).
+
+    SLOT-BASED WAIT (lock nahi): dusri thread pehle se fetch kar rahi ho to
+    uska result wait karte hain - pehle 8s lock par line lagti thi aur
+    timeout par har strategy APNA alag network fetch bhi kar leti thi (3x
+    slow). Ab ek fetch, sab share."""
     if cycle_cache is None:
         return _fetch_live_bars_uncached(sym, tf, today)
     _key = ("bars", sym, tf)
     with _LOCK:
         if _key in cycle_cache:
             return [dict(b) for b in (cycle_cache.get(_key) or [])]
-        _locks = cycle_cache.setdefault("locks", {})
-        _lk = _locks.setdefault(_key, threading.Lock())
-    _got = _lk.acquire(timeout=8)
+        _slot = cycle_cache.get(("slot", sym, tf))
+        if _slot is None:
+            _slot = {"ev": threading.Event(), "bars": None}
+            cycle_cache[("slot", sym, tf)] = _slot
+            _owner = True
+        else:
+            _owner = False
+    if not _owner:
+        _slot["ev"].wait(timeout=12)
+        _bars = _slot.get("bars")
+        if _bars is None:
+            return []
+        return [dict(b) for b in _bars]
     try:
-        with _LOCK:
-            if _key in cycle_cache:
-                return [dict(b) for b in (cycle_cache.get(_key) or [])]
         _bars = _fetch_live_bars_uncached(sym, tf, today)
+        _slot["bars"] = _bars or []
         with _LOCK:
             cycle_cache[_key] = [dict(b) for b in (_bars or [])]
         return [dict(b) for b in (_bars or [])]
     finally:
-        if _got:
-            try:
-                _lk.release()
-            except Exception:
-                pass
+        _slot["ev"].set()
 
 
 def _saved_bt_gate(s, adv=None):
@@ -1870,6 +1884,14 @@ def live_signal_pass(min_interval=240):
                     if _seen:
                         return {"placed": [], "notes": [f"{_tf} latest closed bar already evaluated - waiting for next bar"],
                                 "_waiting": True, "_eval_ms": 0}
+                # OVERLAP GUARD: timeout ke baad purana thread network call me
+                # phansa reh sakta hai; usi strategy par naya eval stack na ho.
+                _sid_l = _s.get("id")
+                with _LOCK:
+                    if _sid_l in _LIVE_RUNNING:
+                        return {"placed": [], "notes": [f"{_tf} pichla eval abhi chal raha hai - overlap skip"],
+                                "_waiting": True, "_eval_ms": 0}
+                    _LIVE_RUNNING.add(_sid_l)
                 _t0 = time.time()
                 _timed_out = False
                 # STRICT per-STRATEGY timeout (not just engine-run): `_intraday_signal`
@@ -1878,9 +1900,17 @@ def live_signal_pass(min_interval=240):
                 # (bars cache + parallel prefetch ke saath cycle fast hai).
                 import concurrent.futures as _cf_one
                 _ex1 = _cf_one.ThreadPoolExecutor(max_workers=1)
-                _f1 = _ex1.submit(place_for_strategy, _s.get("id"),
-                                  signal_check="intraday", timeframe=_tf,
-                                  cycle_cache=_cycle_cache)
+                try:
+                    _f1 = _ex1.submit(place_for_strategy, _s.get("id"),
+                                      signal_check="intraday", timeframe=_tf,
+                                      cycle_cache=_cycle_cache)
+                except Exception:
+                    with _LOCK:
+                        _LIVE_RUNNING.discard(_sid_l)
+                    raise
+                # Discard tab jab thread SACH me khatam ho (timeout par bhi
+                # future chalta rehta hai - tab tak overlap block rahe).
+                _f1.add_done_callback(lambda _f, _sid=_sid_l: _LIVE_RUNNING.discard(_sid))
                 try:
                     _res = _f1.result(timeout=_LIVE_TIMEOUT_S)
                 except _cf_one.TimeoutError:
