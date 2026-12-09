@@ -1969,6 +1969,21 @@ def dry_run_status():
             )
         except Exception as e:
             return {"error": f"strategies unreadable: {e}"[:150], "today": today}
+        # BATCHED state (per-strategy 2 queries × N strategies = 13+ remote
+        # DB round-trips -> endpoint 16s le raha tha, Render 429/502). Ab 2
+        # queries poore set ke liye; fail ho to purana per-strategy path.
+        _open_by_sid, _today_by_sid, _batch_ok = {}, {}, False
+        try:
+            for r in db.fetch_all(
+                    "SELECT strategy_id, id FROM paper_trades WHERE status='open'"):
+                _open_by_sid.setdefault(int(r.get("strategy_id") or 0), r.get("id"))
+            for r in db.fetch_all(
+                    "SELECT strategy_id, COUNT(*) AS c FROM paper_trades "
+                    "WHERE entry_date=? GROUP BY strategy_id", [today]):
+                _today_by_sid[int(r.get("strategy_id") or 0)] = int(r.get("c") or 0)
+            _batch_ok = True
+        except Exception:
+            _batch_ok = False
         for s in rows or []:
             try:
                 sid = s.get("id")
@@ -1994,20 +2009,28 @@ def dry_run_status():
                                 "reason": "AUTO legs need manual direction"})
                     continue
                 try:
-                    has_open = db.fetch_one(
-                        "SELECT id FROM paper_trades WHERE strategy_id=? AND status='open' LIMIT 1", [sid])
-                    if has_open:
-                        out.append({"id": sid, "name": s.get("name"), "decision": "wait",
-                                    "reason": f"open position #{has_open['id']} running"})
-                        continue
-                    # Daily trade-count cap removed (user rule 2026-11):
-                    # count is informational only, never blocks.
-                    try:
-                        _nt = db.fetch_one(
-                            "SELECT COUNT(*) as c FROM paper_trades WHERE strategy_id=? AND entry_date=?", [sid, today])
-                        _done_today = int((_nt or {}).get("c", 0) or 0)
-                    except Exception:
-                        _done_today = 0
+                    if _batch_ok:
+                        _open_id = _open_by_sid.get(int(sid or 0))
+                        if _open_id:
+                            out.append({"id": sid, "name": s.get("name"), "decision": "wait",
+                                        "reason": f"open position #{_open_id} running"})
+                            continue
+                        _done_today = int(_today_by_sid.get(int(sid or 0)) or 0)
+                    else:
+                        has_open = db.fetch_one(
+                            "SELECT id FROM paper_trades WHERE strategy_id=? AND status='open' LIMIT 1", [sid])
+                        if has_open:
+                            out.append({"id": sid, "name": s.get("name"), "decision": "wait",
+                                        "reason": f"open position #{has_open['id']} running"})
+                            continue
+                        # Daily trade-count cap removed (user rule 2026-11):
+                        # count is informational only, never blocks.
+                        try:
+                            _nt = db.fetch_one(
+                                "SELECT COUNT(*) as c FROM paper_trades WHERE strategy_id=? AND entry_date=?", [sid, today])
+                            _done_today = int((_nt or {}).get("c", 0) or 0)
+                        except Exception:
+                            _done_today = 0
                 except Exception as e:
                     out.append({"id": sid, "name": s.get("name"), "decision": "skip",
                                 "reason": f"db check failed: {e}"[:120]})
