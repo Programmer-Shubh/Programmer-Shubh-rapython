@@ -1132,23 +1132,75 @@ async def sensex_option_sync():
         return {"started": False, "error": str(e)[:200]}
 
 
-@router.post("/sync-recorded-options")
-def sync_recorded_options(symbols: str = "NIFTY,BANKNIFTY,FINNIFTY,MIDCPNIFTY,SENSEX",
-                          days: int = 30, max_contracts: int = 10):
-    """Download REAL recorded underlying 1m/5m/15m + recorded 5m option
-    candles and save locally. No synthetic. Fyers token required for Fyers
-    history; expired historical contracts may require NSE bhavcopy / own
-    recorded `option_ticks`. `engine._skip_db=false` uses saved data offline."""
+_SYNC_REC = {"running": False, "started_at": "", "results": [], "done": False}
+
+
+def _sync_recorded_worker(_syms, days, max_contracts):
+    """Background sync body: har symbol sync + prune. State _SYNC_REC me."""
+    from core.services.intraday_option_store import sync_symbol, prune, coverage
     try:
-        from core.services.intraday_option_store import sync_symbol, prune, coverage
-        _syms = [s.strip().upper() for s in (symbols or "").split(",") if s.strip()]
-        results = [sync_symbol(s, days=days, max_contracts=max_contracts) for s in _syms]
+        for _s in _syms:
+            try:
+                _SYNC_REC["results"].append(
+                    sync_symbol(_s, days=days, max_contracts=max_contracts))
+            except Exception as e:
+                _SYNC_REC["results"].append({"symbol": _s, "error": str(e)[:120]})
         try:
             prune(days)
         except Exception:
             pass
-        return {"started": True, "results": results, "coverage": coverage(None, days)}
+        try:
+            _SYNC_REC["coverage"] = coverage(None, days)
+        except Exception:
+            pass
+    finally:
+        _SYNC_REC["running"] = False
+        _SYNC_REC["done"] = True
+
+
+@router.post("/sync-recorded-options")
+def sync_recorded_options(symbols: str = "NIFTY,BANKNIFTY,FINNIFTY,MIDCPNIFTY,SENSEX",
+                          days: int = 30, max_contracts: int = 10,
+                          wait_s: int = 100):
+    """Download REAL recorded underlying 1m/5m/15m + recorded 5m option
+    candles and save locally. No synthetic. Fyers token required for Fyers
+    history; expired historical contracts may require NSE bhavcopy / own
+    recorded `option_ticks`. `engine._skip_db=false` uses saved data offline.
+
+    BOUNDED response: Fyers slow/rate-limited ho to `wait_s` ke baad partial
+    status laut-ta hai; sync background thread me chalta rehta hai (repeat
+    calls naya thread nahi banate - GET jaisa status dikhate hain)."""
+    try:
+        import threading as _thr
+        import datetime as _dtm
+        _syms = [s.strip().upper() for s in (symbols or "").split(",") if s.strip()]
+        if _SYNC_REC.get("running"):
+            return {"started": False, "already_running": True,
+                    "started_at": _SYNC_REC.get("started_at"),
+                    "done": False,
+                    "results": list(_SYNC_REC.get("results") or []),
+                    "note": "Pehle wala sync abhi background me chal raha hai - "
+                            "dobara Fyers ko mat chhedo (429 aur lamba ho jata hai)"}
+        _SYNC_REC.update({"running": True, "done": False, "results": [],
+                          "started_at": _dtm.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                          "coverage": None})
+        _th = _thr.Thread(target=_sync_recorded_worker,
+                          args=(_syms, days, max_contracts),
+                          name="recorded-opt-sync", daemon=True)
+        _th.start()
+        _th.join(timeout=max(5, min(int(wait_s or 100), 240)))
+        _done = bool(_SYNC_REC.get("done"))
+        return {"started": True, "done": _done,
+                "results": list(_SYNC_REC.get("results") or []),
+                "coverage": _SYNC_REC.get("coverage") if _done else None,
+                "note": "" if _done else
+                        ("Fyers slow/rate-limited - sync background me chalta "
+                         "rahega; missing dates agle run par resume honge")}
     except Exception as e:
+        try:
+            _SYNC_REC["running"] = False
+        except Exception:
+            pass
         return {"started": False, "error": str(e)[:200]}
 
 
