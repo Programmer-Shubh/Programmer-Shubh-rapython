@@ -4146,23 +4146,40 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
             ' — signal mile to trade apne-aap lagta hai. <button class="btn btn-sm btn-outline-primary py-0 px-1 ms-1" style="font-size:10px" onclick="showUserLog()">User Log</button>';
         els.forEach(el=>{el.innerHTML='Auto-paper worker: '+info;});
     }
+    async function _userLogFill(body){
+        if(!body) return;
+        let w=null;
+        const _c=window._apWorkerCache;
+        try{ if(_c && (Date.now()-_c.ts)<60000) w=_c.data; }catch(e){}
+        if(!w){
+            try{ w=await A('/api/trades/auto-paper-status'); window._apWorkerCache={ts:Date.now(),data:w}; }
+            catch(e){ w=(_c&&_c.data)||null; }
+        }
+        if(!w){
+            body.innerHTML='<div class="alert alert-warning mb-0">Log abhi load nahi hua (server busy / 429). Thodi der baad retry karo. <button class="btn btn-sm btn-outline-primary py-0" id="ul-retry">Retry</button></div>';
+            const rb=body.querySelector('#ul-retry'); if(rb) rb.onclick=()=>_userLogFill(body);
+            return;
+        }
+        const wk=w.worker||{}, log=(wk.log||[]).slice().reverse().slice(0,80);
+        const strats=w.strategies||[];
+        const esc=s=>String(s==null?'':s).replace(/</g,'&lt;').replace(/>/g,'&gt;');
+        let h='<div class="mb-2"><strong>Per-strategy decision (abhi):</strong><table class="table table-sm"><thead><tr><th>ID</th><th>Name</th><th>Decision</th><th>Reason</th></tr></thead><tbody>';
+        strats.forEach(s=>{h+='<tr><td>'+s.id+'</td><td>'+esc(s.name)+'</td><td><span class="badge '+(s.decision==='DUE'?'bg-success':'bg-secondary')+'">'+esc(s.decision)+'</span></td><td class="small">'+esc(s.reason)+'</td></tr>';});
+        h+='</tbody></table></div><div><strong>Recent worker log (signal checked / skipped / order placed):</strong>'+
+           '<table class="table table-sm"><thead><tr><th>Time</th><th>Strategy</th><th>Worker</th><th>Status</th><th>Detail</th></tr></thead><tbody>';
+        if(!log.length) h+='<tr><td colspan="5" class="text-muted">Abhi log nahi — worker agle cycle me likhega.</td></tr>';
+        log.forEach(e=>{h+='<tr><td class="small">'+esc(e.ts)+'</td><td class="small">'+esc(e.name)+'</td><td class="small">'+esc(e.worker)+'</td><td class="small"><span class="badge '+((String(e.status||'').indexOf('placed')>=0)?'bg-success':'bg-secondary')+'">'+esc(e.status)+'</span></td><td class="small">'+esc(e.message)+'</td></tr>';});
+        h+='</tbody></table></div>';
+        body.innerHTML=h;
+    }
     async function showUserLog(){
-        try{
-            const w=await A('/api/trades/auto-paper-status');
-            const wk=w.worker||{}, log=(wk.log||[]).slice().reverse().slice(0,80);
-            const strats=w.strategies||[];
-            const esc=s=>String(s==null?'':s).replace(/</g,'&lt;').replace(/>/g,'&gt;');
-            let h='<div class="mb-2"><strong>Per-strategy decision (abhi):</strong><table class="table table-sm"><thead><tr><th>ID</th><th>Name</th><th>Decision</th><th>Reason</th></tr></thead><tbody>';
-            strats.forEach(s=>{h+='<tr><td>'+s.id+'</td><td>'+esc(s.name)+'</td><td><span class="badge '+(s.decision==='DUE'?'bg-success':'bg-secondary')+'">'+esc(s.decision)+'</span></td><td class="small">'+esc(s.reason)+'</td></tr>';});
-            h+='</tbody></table></div><div><strong>Recent worker log (signal checked / skipped / order placed):</strong>'+
-               '<table class="table table-sm"><thead><tr><th>Time</th><th>Strategy</th><th>Worker</th><th>Status</th><th>Detail</th></tr></thead><tbody>';
-            if(!log.length) h+='<tr><td colspan="5" class="text-muted">Abhi log nahi — worker agle cycle me likhega.</td></tr>';
-            log.forEach(e=>{h+='<tr><td class="small">'+esc(e.ts)+'</td><td class="small">'+esc(e.name)+'</td><td class="small">'+esc(e.worker)+'</td><td class="small"><span class="badge '+((String(e.status||'').indexOf('placed')>=0)?'bg-success':'bg-secondary')+'">'+esc(e.status)+'</span></td><td class="small">'+esc(e.message)+'</td></tr>';});
-            h+='</tbody></table></div>';
-            const m=document.createElement('div');m.className='modal fade';
-            m.innerHTML='<div class="modal-dialog modal-xl"><div class="modal-content"><div class="modal-header"><h5 class="modal-title">User Log - auto-paper worker</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div><div class="modal-body">'+h+'</div></div></div>';
-            document.body.appendChild(m);const mm=new bootstrap.Modal(m);mm.show();m.addEventListener('hidden.bs.modal',()=>m.remove());
-        }catch(e){alert('User Log load error: '+e.message);}
+        // Modal TURANT khulta hai, data baad me bharta hai: API 10s+ le
+        // sakti hai aur 429 par pehle sirf ek alert aata tha ("open nahi
+        // ho raha"). Ab cached data pehle, fail par modal ke andar Retry.
+        const m=document.createElement('div');m.className='modal fade';
+        m.innerHTML='<div class="modal-dialog modal-xl"><div class="modal-content"><div class="modal-header"><h5 class="modal-title">User Log - auto-paper worker</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div><div class="modal-body"><div class="text-muted">Load ho raha hai…</div></div></div></div>';
+        document.body.appendChild(m);const mm=new bootstrap.Modal(m);mm.show();m.addEventListener('hidden.bs.modal',()=>m.remove());
+        await _userLogFill(m.querySelector('.modal-body'));
     }
     async function loadRobotSaved(force){
         try{loadApWorker();}catch(e){}
@@ -4214,7 +4231,7 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
 `<td><div class="small"><strong>SL</strong> ${(rm.daily_stop_loss_pct?rm.daily_stop_loss_pct+'%':((rm.sl_unit==='pt')?((rm.daily_stop_loss||'-')+' pts'):('₹'+(rm.daily_stop_loss||'-'))))} / <strong>TP</strong> ${(rm.daily_take_profit_pct?rm.daily_take_profit_pct+'%':((rm.tp_unit==='pt')?((rm.daily_take_profit||'-')+' pts'):('₹'+(rm.daily_take_profit||'-'))))}</div><button class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:11px" onclick="stratEditSltp(${s.id})" title="Is strategy ka SL/TP edit karo - agla paper/live order inhi DB values ko use karega">✏ Edit SL/TP</button></td><td class="small">${btH}</td><td><span class="badge ${(s.expired===true||s.display_status==='expired')?'badge-expired':s.status==='active'?'badge-active':'badge-draft'}">${(s.expired===true||s.display_status==='expired')?'expired':(s.status||'active')}</span>${(s.expired===true||s.display_status==='expired')?' <button class="btn btn-sm btn-outline-warning py-0 px-1 ms-1" style="font-size:11px" onclick="stratRenew('+s.id+',this)" title="Expiry renew karo - next weekly expiry par shift karke status active karo (auto-paper worker dobara trade laga sakta hai)">↻ Renew</button>':''}</td><td>${modeH}${halt?'<span class="badge bg-warning ms-1" title="'+String(halt).replace(/"/g,'&quot;')+'">LIVE HALTED</span>':''}</td>`+
 `<td><button class="btn btn-sm ${(pe?'btn-success':'btn-outline-secondary')}" title="Deploy to Paper (User Defined) - auto-paper worker isi strategy par user ke config par trade lagata hai; OFF = naya auto/paper trade band" onclick="stratPaperToggle(${s.id},${!pe})">${pe?'Paper ON':'Paper OFF'}</button></td>`+
 `<td><button class="btn btn-sm ${(lv?'btn-success':'btn-outline-secondary')}" title="Deploy to Live (User Defined) - platform koi tip nahi deta; real order user ke apne ON/OFF se" onclick="stratLiveToggle(${s.id},${!lv})">${lv?'Live ON':'Live OFF'}</button></td>`+
-`<td style="white-space:nowrap"><span class="badge bg-light text-dark me-1" title="Executed-data log - user ke apne configured strategy ka replay, koi tipped call nahi">User Log</span>${onH}<button class="btn btn-sm btn-outline-primary" onclick="backtestFromRobot(${s.id},false,this)">Backtest</button> <button class="btn btn-sm btn-success" onclick="backtestFromRobot(${s.id},true,this)" title="Fresh run + result ko strategy me save karo (Saved BT pill, cards, Trade History update)">BT &amp; Save</button> <button class="btn btn-sm btn-outline-secondary" onclick="stratHistory(${s.id},'${(s.name||'').replace(/'/g,'')}')">History</button> <button class="btn btn-sm btn-outline-info" onclick="stratDetail(${s.id},'${s.name||''}')">Paper Detail</button> <button class="btn btn-sm btn-outline-primary" onclick="editStrat(${s.id})" title="Saved strategy edit karo">Edit</button> <button class="btn btn-sm btn-outline-dark" onclick="delRobotSaved(${s.id})">Delete</button></td></tr>`;
+`<td style="white-space:nowrap"><button class="btn btn-sm btn-outline-dark me-1 py-0 px-1" style="font-size:10px" title="Executed-data log - user ke apne configured strategy ka replay, koi tipped call nahi" onclick="stratHistory(${s.id},'${(s.name||'').replace(/'/g,'')}')">User Log</button>${onH}<button class="btn btn-sm btn-outline-primary" onclick="backtestFromRobot(${s.id},false,this)">Backtest</button> <button class="btn btn-sm btn-success" onclick="backtestFromRobot(${s.id},true,this)" title="Fresh run + result ko strategy me save karo (Saved BT pill, cards, Trade History update)">BT &amp; Save</button> <button class="btn btn-sm btn-outline-secondary" onclick="stratHistory(${s.id},'${(s.name||'').replace(/'/g,'')}')">History</button> <button class="btn btn-sm btn-outline-info" onclick="stratDetail(${s.id},'${s.name||''}')">Paper Detail</button> <button class="btn btn-sm btn-outline-primary" onclick="editStrat(${s.id})" title="Saved strategy edit karo">Edit</button> <button class="btn btn-sm btn-outline-dark" onclick="delRobotSaved(${s.id})">Delete</button></td></tr>`;
             });
             h+='</tbody></table>'; boxes.forEach(b=>b.innerHTML=h);_setCachedHtml('robotSavedCache_v2',h);
             // Lots qty hint: lots x official lot-size (symbol wise ek hi fetch) — class-based, table 2 jagah hai
