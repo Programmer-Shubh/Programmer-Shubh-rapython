@@ -116,11 +116,16 @@ class FyersHistoryData:
         return ""
 
     # ---------- main ----------
+    _HTTP_TIMEOUT = 8   # per-transport cap: 30s x kai transports = minute-long hang
+
     def _native_history(self, payload: dict) -> dict:
-        """Direct v3 data-host call. NOTE: Render free tier shared IPs ke liye
-        broker ke internal endpoints ko egress proxy (static IP) se bheja
-        jata hai - warna cloud IPs par "Please provide a valid symbol"
-        jaisi misleading rejections / connection resets aate hain."""
+        """Bounded v3 data-host call.
+
+        DIRECT pehle (quotes isi host par direct chalte hain), proxy sirf
+        network-fail par. Har transport par 8s cap: pehle proxy 30s + direct
+        30s + SDK milakar ek call minute se zyada latak sakti thi - sync aur
+        live worker dono isi me phanste the. `_net` marker network-fail batata
+        hai taaki caller SDK/retry se aur na wait kare."""
         try:
             import requests as _rq
         except Exception:
@@ -132,53 +137,45 @@ class FyersHistoryData:
             "Content-Type": "application/json",
             "version": "3",
         }
-        # 1) Static-IP proxy (eg. zeroip.snipy.in) - broker-internal endpoint
+        _last = {"s": "error", "message": "no route", "_net": True}
+
+        def _from_resp(_r):
+            if getattr(_r, "status_code", 0) == 200:
+                try:
+                    body = _r.json() or {}
+                except Exception:
+                    body = None
+                if isinstance(body, dict):
+                    if body.get("candles") is not None:
+                        return {"s": "ok", "code": 200, "message": "", **body}
+                    return body
+                return {"s": "error", "message": "non-JSON response"}
+            return {"s": "error", "code": getattr(_r, "status_code", 0),
+                    "message": (getattr(_r, "text", "") or "")[:200]}
+
+        # 1) DIRECT (fast path - same host jahan quotes direct chalte hain)
+        if _rq is not None:
+            try:
+                _r = _rq.get(self.HISTORY_URL, params=payload, headers=headers,
+                             timeout=self._HTTP_TIMEOUT)
+                _last = _from_resp(_r)
+                if _last.get("s") == "ok" or _last.get("code"):
+                    return _last      # HTTP jawab mil gaya - proxy/SDK ki zaroorat nahi
+            except Exception as e:
+                _last = {"s": "error", "_net": True,
+                         "message": f"direct: {str(e)[:120]}"}
+        # 2) Static-IP egress proxy (sirf network-fail par)
         try:
             from core.services import egress_proxy as _eg
             _r = _eg.sync_request("GET", self.HISTORY_URL, headers=headers,
-                                  params=payload, timeout=30)
+                                  params=payload, timeout=self._HTTP_TIMEOUT)
             if _r is not None:
-                if getattr(_r, "status_code", 0) == 200:
-                    try:
-                        body = _r.json() or {}
-                    except Exception:
-                        body = None
-                    if isinstance(body, dict):
-                        if body.get("candles") is not None:
-                            return {"s": "ok", "code": 200, "message": "", **body}
-                        return body
-                    return {"s": "error", "message": "non-JSON response"}
-                return {"s": "error", "code": getattr(_r, "status_code", 0),
-                        "message": (getattr(_r, "text", "") or "")[:200]}
+                _last = _from_resp(_r)
+                return _last
         except Exception as e:
-            try:
-                from core.services import egress_proxy as _eg
-                _l = getattr(_eg, "logger", None)
-                if _l:
-                    _l.warning("fyers history proxy attempt failed: %s", e)
-            except Exception:
-                pass
-        # 2) Direct fallback (todaydirect bhi nahi hua to SDK try karo)
-        r = None
-        if _rq is not None:
-            try:
-                r = _rq.get(self.HISTORY_URL, params=payload, headers=headers, timeout=30)
-            except Exception as e:
-                return {"s": "error", "message": f"request failed: {str(e)[:150]}"}
-        if r is not None and r.status_code == 200:
-            try:
-                body = r.json()
-            except Exception:
-                return {"s": "error", "message": "non-JSON response"}
-            if isinstance(body, dict):
-                if body.get("candles") is not None:
-                    return {"s": "ok", "code": 200, "message": "", **body}
-                return body
-            return {"s": "error", "message": f"non-dict response: {str(body)[:120]}"}
-        if r is not None:
-            return {"s": "error", "code": r.status_code,
-                    "message": (getattr(r, 'text', '') or '')[:200]}
-        return {"s": "error", "message": "no route (proxy+direct failed)"}
+            _last = {"s": "error", "_net": True,
+                     "message": f"proxy: {str(e)[:120]}"}
+        return _last
 
     def _sdk_history(self, payload: dict) -> dict:
         resp = self.fy.history(data=payload)
@@ -214,13 +211,16 @@ class FyersHistoryData:
                 if "invalid symbol" in str(resp.get("message") or "").lower():
                     return {"s": "error", "code": str(resp.get("code") or "-300"),
                             "message": str(resp.get("message") or "Invalid symbol provided")[:200]}
-                # fall back to the official SDK (older/newer base URLs)
-                try:
-                    alt = self._sdk_history(payload)
-                    if isinstance(alt, dict) and alt.get("s") == "ok":
-                        resp = alt
-                except Exception as e:
-                    resp = {"s": "error", "message": f"SDK error: {str(e)[:150]}"}
+                # SDK fallback sirf tab jab server ne HTTP jawab diya ho
+                # (older/newer base URL issue). Network timeout par SDK bhi
+                # usi host par atkega - 3rd hang avoid karo.
+                if not resp.get("_net"):
+                    try:
+                        alt = self._sdk_history(payload)
+                        if isinstance(alt, dict) and alt.get("s") == "ok":
+                            resp = alt
+                    except Exception as e:
+                        resp = {"s": "error", "message": f"SDK error: {str(e)[:150]}"}
             if resp.get("s") == "ok":
                 self._reset_cooldown()
                 return resp
@@ -238,6 +238,11 @@ class FyersHistoryData:
             if code == "411" or "invalid" in str(resp.get("message", "")).lower() and "token" in str(resp.get("message", "")).lower():
                 return {"s": "error", "code": code,
                         "message": "Access token invalid/expired - Refresh Tokens dabao (Brokers page)"}
+            if resp.get("_net"):
+                # Network timeout/reset: wahi request dobara bhejna sirf
+                # aur time khaata hai (Fyers limit bhi nahi khulti).
+                return {"s": "error", "code": "", "_net": True,
+                        "message": str(resp.get("message") or "network fail")[:200]}
             if attempt == retries:
                 return {"s": "error", "code": code, "message": str(resp.get("message") or json.dumps(resp)[:200])}
             last_err = str(resp.get("message") or code)
