@@ -1204,6 +1204,26 @@ def sync_recorded_options(symbols: str = "NIFTY,BANKNIFTY,FINNIFTY,MIDCPNIFTY,SE
         return {"started": False, "error": str(e)[:200]}
 
 
+@router.get("/recorded-sync/status")
+def recorded_sync_status():
+    """Recorded option-data sync status: manual run (background) + daily
+    auto-sync retry state + saved-data coverage. Kuch bhi trigger nahi karta."""
+    out = {}
+    try:
+        out["manual"] = {"running": bool(_SYNC_REC.get("running")),
+                         "done": bool(_SYNC_REC.get("done")),
+                         "started_at": _SYNC_REC.get("started_at") or "",
+                         "results": list(_SYNC_REC.get("results") or [])[-6:]}
+    except Exception:
+        out["manual"] = {}
+    try:
+        from core.services.intraday_option_store import sync_status
+        out["auto"] = sync_status()
+    except Exception as e:
+        out["auto"] = {"error": str(e)[:150]}
+    return out
+
+
 @router.post("/nse-option-sync")
 async def nse_option_sync():
     """NSE official F&O bhavcopy se REAL index-option premiums bhavcopy_data

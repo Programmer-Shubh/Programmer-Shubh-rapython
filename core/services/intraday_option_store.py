@@ -430,17 +430,58 @@ def run_daily_sync(days=RETENTION_DAYS, max_symbols=5, max_contracts=6):
     return {"results": results, "coverage": coverage()}
 
 
+_RETRY_S = 20 * 60          # fail hone par agla attempt 20 min baad
+_MAX_ATTEMPTS = 12          # 15:35 + 12x20min = ~19:35 tak retry window
+
+
+def _sync_ok(res):
+    """Kya is run me kuch REAL data store hua? 429/cooldown par stored=0
+    rehta hai - tab din ko 'done' mark karna data kho deta tha."""
+    try:
+        for r in ((res or {}).get("results") or []):
+            if int((r or {}).get("stored") or 0) > 0:
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def sync_status():
+    """Last auto-sync attempt ka status (UI/debug ke liye) + coverage."""
+    try:
+        return {"last": dict(_LAST_SYNC), "coverage": coverage()}
+    except Exception:
+        return {"last": {}, "coverage": {}}
+
+
 def start_background(interval_s=86400, check_s=300):
-    """Daemon thread: wait for 15:35 IST, sync once per day, never exit."""
+    """Daemon thread: 15:35 IST ke baad daily sync, aur FAIL (429/cooldown/
+    timeout) hone par har 20 min retry - ek 429 poori shaam ka data nahi
+    khaata. Retry window ~19:35 tak; data milte hi ruk jata hai."""
     def _loop():
         while True:
             try:
                 now = _ist_now()
                 key = now.strftime("%Y-%m-%d")
-                if (now.hour * 60 + now.minute >= 15 * 60 + 35
-                        and _LAST_SYNC.get("day") != key):
-                    _LAST_SYNC["day"] = key
-                    run_daily_sync()
+                mins = now.hour * 60 + now.minute
+                if 15 * 60 + 35 <= mins <= 23 * 60:
+                    if _LAST_SYNC.get("day") != key:
+                        _LAST_SYNC.update({"day": key, "ok": False,
+                                           "attempts": 0, "ts": 0.0,
+                                           "last": {}})
+                    _due = (not _LAST_SYNC.get("ok")
+                            and int(_LAST_SYNC.get("attempts") or 0) < _MAX_ATTEMPTS
+                            and (_time.time() - float(_LAST_SYNC.get("ts") or 0)
+                                 >= _RETRY_S))
+                    if _due:
+                        _LAST_SYNC["attempts"] = int(_LAST_SYNC.get("attempts") or 0) + 1
+                        _LAST_SYNC["ts"] = _time.time()
+                        try:
+                            _res = run_daily_sync()
+                        except Exception as _e:
+                            _res = {"error": str(_e)[:120]}
+                        _LAST_SYNC["last"] = _res
+                        _LAST_SYNC["ok"] = _sync_ok(_res)
             except Exception:
                 pass
             _time.sleep(check_s)
