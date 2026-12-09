@@ -3,7 +3,36 @@ _NSE_CHAIN_TTL = 20  # seconds
 _NSE_CHAIN_FAIL = {}  # symbol -> ts (negative cache: fail par dobara mat todo)
 
 
+_NSE_CHAIN_INFLIGHT = {"fut": None}
+
+
 def fetch_nse_option_chain(symbol: str) -> dict:
+    """NSE chain with a HARD 6s cap (thread-guarded wrapper).
+
+    Cloud par NSE call 25s tak latak sakti hai (proxy 5+8s, direct 5+7s) aur
+    ek hi call live-worker ko 15s timeout de deti thi. Ab caller max 6s wait
+    karta hai; fetch background thread me chalta reh kar apna cache bhar
+    deta hai. Ek waqt me ek hi fetch (concurrent callers ko {}).
+    """
+    try:
+        fut = _NSE_CHAIN_INFLIGHT.get("fut")
+        if fut is not None and not fut.done():
+            return {}
+        import concurrent.futures as _cf
+        _ex = _cf.ThreadPoolExecutor(max_workers=1)
+        fut = _ex.submit(_fetch_nse_option_chain_raw, symbol)
+        _NSE_CHAIN_INFLIGHT["fut"] = fut
+        try:
+            return fut.result(timeout=6) or {}
+        except Exception:
+            return {}
+        finally:
+            _ex.shutdown(wait=False, cancel_futures=True)
+    except Exception:
+        return {}
+
+
+def _fetch_nse_option_chain_raw(symbol: str) -> dict:
     """NSE ka LIVE option chain (index options) - {expiry: {strike: {"CE":px,"PE":px}}}.
     Cloud par bhi try hota hai (cookies + browser headers). Fail -> {}.
     Ye stock options ke liye nahi hota (NSE public API sirf indices deta hai)."""
