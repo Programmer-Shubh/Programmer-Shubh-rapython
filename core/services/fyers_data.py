@@ -227,14 +227,13 @@ class FyersHistoryData:
             code = str(resp.get("code", "") or "")
             if code == "429" or "rate" in str(resp.get("message", "")).lower():
                 self._trip_cooldown()
-                # Bada backoff sirf ek baar - global cooldown baaki callers ko
-                # fail-fast kar dega, isliye retry loop chhota rakho.
-                time.sleep(min(20.0, 4.0 * attempt))
-                last_err = (f"429 rate-limit (backoff; cooldown "
-                            f"{int(self.cooldown_remaining())}s)")
-                if attempt >= 2:
-                    break
-                continue
+                # Koi retry/sleep nahi: global cooldown khud hi sab callers ko
+                # fail-fast kar deta hai. Pehle yahan 4-8s sleep + dobara call
+                # hoti thi -> request 60s+ ho jati thi (Render 502).
+                return {"s": "error", "code": "429",
+                        "message": (f"429 rate-limit (cooldown "
+                                    f"{int(self.cooldown_remaining())}s) - "
+                                    "thodi der baad retry")}
             if code == "411" or "invalid" in str(resp.get("message", "")).lower() and "token" in str(resp.get("message", "")).lower():
                 return {"s": "error", "code": code,
                         "message": "Access token invalid/expired - Refresh Tokens dabao (Brokers page)"}
