@@ -392,6 +392,7 @@ class FyersV3:
           limitPrice=0 par -> order broker me rest/reject, kabhi execute nahi)
         - side: 1 = BUY, -1 = SELL (strict int)
         - qty: strict int, lot-size multiple (caller ki zimmedari), >= 1
+        - stop_loss/take_profit: entry se OFFSET points (Fyers spec), absolute price NAHI
         - Poori response (code + message) error me detail-log hoti hai taaki
           order rejection ka ASLI reason turant dikhe."""
         fy_order_type_map = {
@@ -433,6 +434,12 @@ class FyersV3:
             "disclosedQty": 0,
             "offlineOrder": False,
         }
+        # Fyers SDK spec: stopLoss/takeProfit = OFFSET from entry price,
+        # legType 1 = points (2 = % of entry). Caller absolute level ki
+        # jagah offset bhejta hai (routes/broker._tpsl_offsets). SL/TP
+        # na ho to legType mat bhejo (purana payload bilkul same).
+        if _sl > 0 or _tp > 0:
+            payload["legType"] = 1
         logger.info("Fyers place_order payload: %s", json.dumps(payload))
         try:
             result = await self._request("POST", "/api/v3/orders/sync", data=payload)

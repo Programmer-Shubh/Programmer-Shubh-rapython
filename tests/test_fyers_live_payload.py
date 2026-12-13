@@ -76,16 +76,37 @@ def test_payload_includes_broker_side_tpsl(monkeypatch):
     fy, cap = _mock_fy(monkeypatch)
     import asyncio
     asyncio.run(fy.place_order("NSE:NIFTY26OCT22450PE", "BUY", 75, "LIMIT",
-                               price=189.5, stop_loss=170.25, take_profit=210.75))
+                               price=189.5, stop_loss=30.0, take_profit=40.0))
     p = cap["data"]
     assert p["type"] == 1
-    assert p["stopLoss"] == 170.25
-    assert p["takeProfit"] == 210.75
-    # Default/no TPSL remains zero and workable.
+    # Fyers spec: stopLoss/takeProfit = OFFSET (points) from entry,
+    # legType 1 = points. Absolute level caller pehle convert karta hai.
+    assert p["stopLoss"] == 30.0
+    assert p["takeProfit"] == 40.0
+    assert p["legType"] == 1
+    # Default/no TPSL remains zero, legType absent - payload unchanged.
     fy, cap = _mock_fy(monkeypatch)
     asyncio.run(fy.place_order("NSE:NIFTY26OCT22450PE", "BUY", 75, "MARKET"))
     assert cap["data"]["stopLoss"] == 0
     assert cap["data"]["takeProfit"] == 0
+    assert "legType" not in cap["data"]
+
+
+def test_tpsl_offsets_from_absolute_levels():
+    """Manual live path: absolute SL/TP level -> Fyers offset (points)."""
+    from routes.broker import _tpsl_offsets
+    # BUY entry 100: SL level 70 -> 30 below; TP 140 -> 40 above
+    assert _tpsl_offsets(100, 70, 140, "BUY") == (30.0, 40.0)
+    # SELL entry 100: SL level 130 -> 30 above; TP 60 -> 40 below
+    assert _tpsl_offsets(100, 130, 60, "SELL") == (30.0, 40.0)
+    # Wrong-direction levels -> 0 (broker ko kuch na bhejo)
+    assert _tpsl_offsets(100, 130, 60, "BUY") == (0.0, 0.0)
+    assert _tpsl_offsets(100, 70, 140, "SELL") == (0.0, 0.0)
+    # No ref / no levels
+    assert _tpsl_offsets(0, 70, 140, "BUY") == (0.0, 0.0)
+    assert _tpsl_offsets(100, 0, 0, "BUY") == (0.0, 0.0)
+    # Tick rounding (0.05)
+    assert _tpsl_offsets(100.13, 70.11, 140.18, "BUY") == (30.0, 40.05)
 
 
 def test_payload_rejects_bad_qty_and_limit_zero_price(monkeypatch):

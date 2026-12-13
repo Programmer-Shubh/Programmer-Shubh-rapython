@@ -1660,6 +1660,36 @@ def _round_tick(px: float, tick: float = 0.05) -> float:
         return 0.0
 
 
+def _tpsl_offsets(ref_px, sl_level, tp_level, txn):
+    """Fyers TPSL offsets (points from entry) from absolute premium levels.
+
+    Fyers Python SDK spec: stopLoss/takeProfit are OFFSETS relative to
+    entry (legType 1 = points), NOT absolute prices. Pehle absolute level
+    seedha bhej diya jata tha (entry 100, SL level 70 -> broker ko "70
+    points door" samjha = asli SL 30 par). Ab: BUY sl_off=ref-level,
+    tp_off=level-ref; SELL ulte. Direction galat / ref gayab ho to 0
+    (broker ko kuch na bhejo - app ka apna SL/TP monitor handle karega).
+    Returns (sl_offset, tp_offset), tick-rounded to 0.05."""
+    try:
+        ref = float(ref_px or 0)
+        sl = float(sl_level or 0)
+        tp = float(tp_level or 0)
+    except Exception:
+        return 0.0, 0.0
+    if ref <= 0:
+        return 0.0, 0.0
+    _buy = str(txn or "BUY").upper() != "SELL"
+    sl_off = (ref - sl) if (_buy and sl > 0) else ((sl - ref) if (not _buy and sl > 0) else 0.0)
+    tp_off = (tp - ref) if (_buy and tp > 0) else ((ref - tp) if (not _buy and tp > 0) else 0.0)
+    sl_off = _round_tick(sl_off) if sl_off > 0 else 0.0
+    tp_off = _round_tick(tp_off) if tp_off > 0 else 0.0
+    if sl_off <= 0:
+        sl_off = 0.0
+    if tp_off <= 0:
+        tp_off = 0.0
+    return sl_off, tp_off
+
+
 # ---------------------------------------------------------------------------
 # MARGIN GUARD (REAL MONEY): Fyers ne aaj 12 orders "Margin Shortfall:
 # Available INR 0.00" par REJECT kiye - har signal par ek rejected order.
@@ -2270,6 +2300,8 @@ async def place_live_order(req: LiveOrderRequest):
         preview["price_source"] = _ltp_source
         _tpsl_sl = 0.0
         _tpsl_tp = 0.0
+        _tpsl_sl_off = 0.0
+        _tpsl_tp_off = 0.0
         _tpsl_native = False
         try:
             from utils.helpers import sltp_premium_level as _sltp_level
@@ -2293,13 +2325,23 @@ async def place_live_order(req: LiveOrderRequest):
                     _tpsl_sl = _round_tick(_tpsl_sl)
                 if _tpsl_tp > 0:
                     _tpsl_tp = _round_tick(_tpsl_tp)
+                # Fyers ko ABSOLUTE level nahi, entry se OFFSET (points)
+                # jata hai (SDK: stopLoss/takeProfit relative to entry,
+                # legType 1 = points). Absolute bhejne par broker usko
+                # doori samajh leta tha - SL galat distance par lagta tha.
+                _tpsl_sl_off, _tpsl_tp_off = _tpsl_offsets(
+                    _ref_px, _tpsl_sl, _tpsl_tp, txn)
         except Exception:
             pass
         if _tpsl_sl > 0:
             preview["stop_loss"] = _tpsl_sl
         if _tpsl_tp > 0:
             preview["take_profit"] = _tpsl_tp
-        if _tpsl_sl > 0 or _tpsl_tp > 0:
+        if _tpsl_sl_off > 0:
+            preview["tpsl_sl_offset"] = _tpsl_sl_off
+        if _tpsl_tp_off > 0:
+            preview["tpsl_tp_offset"] = _tpsl_tp_off
+        if _tpsl_sl_off > 0 or _tpsl_tp_off > 0:
             preview["tpsl_attached"] = True
         if not _limit_px and _ltp_source in ("model", "db-close", "none"):
             # Safety (user bug 27-10): model/DB price par LIMIT nahi bhejte -
@@ -2422,13 +2464,13 @@ async def place_live_order(req: LiveOrderRequest):
                                                order_type="LIMIT",
                                                price=max(0.05, _round_tick(_px_i)),
                                                validity="IOC",
-                                               stop_loss=_tpsl_sl,
-                                               take_profit=_tpsl_tp)
+                                               stop_loss=_tpsl_sl_off,
+                                               take_profit=_tpsl_tp_off)
                     if not res.get("success"):
                         return {"error": f"Fyers rejected order: {res.get('error') or res.get('data')}",
                                 "preview": preview, "broker_response": res.get("data", {})}
                     order_id = str((res.get("data") or {}).get("order_id", ""))
-                    _tpsl_native = bool((_tpsl_sl > 0 or _tpsl_tp > 0) and order_id)
+                    _tpsl_native = bool((_tpsl_sl_off > 0 or _tpsl_tp_off > 0) and order_id)
                     broker_ref = preview["symbol"]
                     _order_attempts.append({"order_id": order_id, "limit_price": _round_tick(_px_i),
                                             "attempt": f"{'cross-touch' if _cross else 'buffer'}x{_mult or 1}",
@@ -2465,7 +2507,7 @@ async def place_live_order(req: LiveOrderRequest):
                 # LTP/model dono fail (na mili) -> fail-open purana MARKET:
                 # order entry ko block karna worse hai. Marked in attempts.
                 res = await fy.place_order(preview["symbol"], txn, broker_qty, order_type="MARKET",
-                                           stop_loss=_tpsl_sl, take_profit=_tpsl_tp)
+                                           stop_loss=_tpsl_sl_off, take_profit=_tpsl_tp_off)
                 if not res.get("success"):
                     return {"error": f"Fyers rejected order: {res.get('error') or res.get('data')}",
                             "preview": preview, "broker_response": res.get("data", {})}
@@ -2605,6 +2647,8 @@ async def place_live_order(req: LiveOrderRequest):
                 "native_sltp": bool(_tpsl_native),
                 "broker_tpsl_stop": _tpsl_sl,
                 "broker_tpsl_target": _tpsl_tp,
+                "broker_tpsl_sl_offset": _tpsl_sl_off,
+                "broker_tpsl_tp_offset": _tpsl_tp_off,
             }),
         })
         # Mirror: strategy me Paper ON bhi hai to ek PAPER COPY bhi dalo
