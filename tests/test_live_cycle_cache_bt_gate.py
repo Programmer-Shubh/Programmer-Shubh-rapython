@@ -74,9 +74,13 @@ def test_bt_gate_uses_saved_strategy_rules():
     # No BT -> fail
     ok, why, _ = ap._saved_bt_gate(_row(None), {})
     assert ok is False and "Saved BT nahi hai" in why, why
-    # 0-trade BT -> fail (Saved BT ka matlab hi kam se kam 1 trade)
+    # 0-trade BT without explicit threshold -> PASS (यूजर बाद में BT चला सकता है)
     ok, why, _ = ap._saved_bt_gate(_row(dict(m, total_trades=0)), {})
-    assert ok is False, why
+    assert ok is True, why
+    assert "WARN" in why, why
+    # 0-trade BT with explicit threshold -> fail
+    ok, why, _ = ap._saved_bt_gate(_row(dict(m, total_trades=0)), {"bt_gate_min_trades": 3})
+    assert ok is False and "trades 0 < 3" in why, why
     # Bina saved thresholds: kamzor BT bhi pass (koi default PF/WR niyam nahi)
     ok, why, summ = ap._saved_bt_gate(_row(m), {})
     assert ok is True and "25 trades" in summ, (why, summ)

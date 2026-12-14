@@ -3916,6 +3916,27 @@ class BacktestEngine:
                         break
             except Exception:
                 val = None
+
+        # SENSEX/BANKEX के लिए NSE chain नहीं मिलता, इसलिए Fyers broker
+        # quote (live_emptyexp path) को हमेशा ट्राई करें - भले ही chainmap
+        # skip हुआ हो। यह SENSEX CE/BUY जैसी स्ट्रैटेजी के लिए जरूरी है
+        # जब recorded/lakehouse डेटा उपलब्ध नहीं होता।
+        if not val and _live_ok and str(self.bt_symbol or "").upper() in ("SENSEX", "BANKEX", "SENSEX50"):
+            try:
+                _dl_ok = True
+                try:
+                    _dl_ok = not self._deadline_reached(4.0)
+                except Exception:
+                    _dl_ok = True
+                if _dl_ok:
+                    from core.services.contract_pricer import get_contract_ltps as _gcl_s
+                    _oc_s = (float(strike), str(option_type or "").upper())
+                    _px_s = _gcl_s(self.bt_symbol, [_oc_s], "") or {}
+                    val = _px_s.get(_oc_s)
+                    if val and float(val) > 0:
+                        _hit("live_emptyexp_sensex")
+            except Exception:
+                val = None
         if not val and _live_ok:
             # Aakhri scan fallback: expiry khaali = pricer nearest contract
             # (Fyers broker-quote) try karega - yehi path live chain page

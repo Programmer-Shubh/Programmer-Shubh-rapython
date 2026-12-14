@@ -906,13 +906,20 @@ def _saved_bt_gate(s, adv=None):
     # chahiye (trades >= 1).
     _min_tr_f = _saved_thr("bt_gate_min_trades")
     _min_tr = max(1, int(_min_tr_f)) if _min_tr_f is not None else 1
+    _min_tr_explicit = _min_tr_f is not None
     if int(trades or 0) < _min_tr:
         # Saved BT me hi _min_tr se kam trades hain -> gate kabhi pass nahi
         # hoga. Reason me action likho warna user ko lagta hai signal kharab
         # hai (aaj sensex ce sell: 1 trade vs threshold 3).
-        return False, (f"Saved BT gate FAIL: trades {trades} < {_min_tr} - "
-                       f"Saved BT me kaafi trades nahi; naya BT chalao ya "
-                       f"threshold kam karo ({_summ})"), _summ
+        # agar explicit threshold nahi set hai aur trades=0 hai, तो warning
+        # देकर pass कर दो - यूजर बाद में BT चला सकता है।
+        if trades == 0 and not _min_tr_explicit:
+            return True, (f"Saved BT gate WARN: trades 0 (no saved BT data) - "
+                          f"entry allowed but monitor closely ({_summ})"), _summ
+        else:
+            return False, (f"Saved BT gate FAIL: trades {trades} < {_min_tr} - "
+                           f"Saved BT me kaafi trades nahi; naya BT chalao ya "
+                           f"threshold kam karo ({_summ})"), _summ
     # PF threshold: sirf jab saved strategy me save ho (infinite PF pass).
     _pf_need = _saved_thr("bt_gate_profit_factor")
     if _pf_need is not None and not bt.get("profit_factor_infinite"):
