@@ -280,6 +280,13 @@ def _archive_result(strategy_id, res, config_hash="", stored_at=""):
                     pass
         except Exception:
             pass
+        # Manual save/BT&Save/restore yahan archive hota hai -> is strategy
+        # ki delete-suppression hata do (backfill isey banayega hi nahi jab
+        # tak suppressed hai; guard _generate_and_save_backtest me hai).
+        try:
+            _bt_backfill_unclear(strategy_id)
+        except Exception:
+            pass
         return int(_aid or 0)
     except Exception:
         return 0
@@ -591,6 +598,69 @@ def _bt_summary(row) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# BT-history cleared suppression: Trade History "All Delete" saved BTs mita
+# deta hai, lekin ye backfill missing BT dekh kar turant dobara bana deta tha
+# (delete -> kuch seconds me rows wapas). Delete ke waqt maujood strategy
+# ids settings me mark ho jate hain; backfill unhe skip karta hai. Manual
+# BT&Save / strategy save par id list se hat jati hai (user ne khud manga).
+# ---------------------------------------------------------------------------
+_BT_CLEARED_KEY = "bt_backfill_cleared_ids"
+
+
+def _bt_backfill_cleared_ids() -> set:
+    try:
+        import json as _js
+        row = Database.get_instance().fetch_one(
+            "SELECT setting_value FROM settings WHERE setting_key=?",
+            [_BT_CLEARED_KEY])
+        if row and row.get("setting_value"):
+            v = _js.loads(row["setting_value"])
+            if isinstance(v, list):
+                return {int(x) for x in v}
+    except Exception:
+        pass
+    return set()
+
+
+def _bt_backfill_save_cleared(ids) -> None:
+    import json as _js
+    db = Database.get_instance()
+    payload = _js.dumps(sorted(int(x) for x in (ids or [])))
+    try:
+        db.execute("INSERT INTO settings (setting_key,setting_value,updated_at) VALUES (?,?,CURRENT_TIMESTAMP) "
+                   "ON CONFLICT(setting_key) DO UPDATE SET setting_value=excluded.setting_value,updated_at=CURRENT_TIMESTAMP",
+                   [_BT_CLEARED_KEY, payload])
+    except Exception:
+        db.execute("INSERT OR REPLACE INTO settings (setting_key,setting_value,updated_at) VALUES (?,?,CURRENT_TIMESTAMP)",
+                   [_BT_CLEARED_KEY, payload])
+
+
+def _bt_backfill_mark_cleared(ids) -> None:
+    """All-Delete ke waqt maujood strategies ko suppression me daalo (union)."""
+    try:
+        cur = _bt_backfill_cleared_ids()
+        cur.update(int(x) for x in (ids or []) if x)
+        if cur:
+            _bt_backfill_save_cleared(cur)
+    except Exception:
+        pass
+
+
+def _bt_backfill_unclear(strategy_id) -> None:
+    """Manual save/BT&Save par is strategy ki suppression hata do."""
+    try:
+        sid = int(strategy_id or 0)
+        if not sid:
+            return
+        cur = _bt_backfill_cleared_ids()
+        if sid in cur:
+            cur.discard(sid)
+            _bt_backfill_save_cleared(cur)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # Saved BT backfill: save ke waqt option data abhi download ho raha ho
 # (`_run_backtest_core` data_pending) ya engine error de to koi result save
 # nahi hota aur card par "No BT yet — click Backtest" dikhta rehta hai (aaj
@@ -678,6 +748,10 @@ def _generate_and_save_backtest(strategy_id) -> bool:
         row2 = db.fetch_one("SELECT last_backtest FROM strategies WHERE id=?", [strategy_id])
         if row2 and _bt_has_saved_result(row2.get("last_backtest")):
             return True
+        # Delete-all guard: run ke dauran user ne history clear kar di ho to
+        # result dobara mat likho (wahi "delete ke baad wapas" bug tha).
+        if int(strategy_id or 0) in _bt_backfill_cleared_ids():
+            return False
         from datetime import datetime, timedelta, timezone
         _now = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d %H:%M")
         try:
@@ -754,6 +828,16 @@ def ensure_saved_backtests(strategy_ids=None) -> bool:
             ids = [int(x) for x in (strategy_ids or []) if x]
     except Exception:
         return False
+    if not ids:
+        return False
+    # All-Delete se cleared strategies ka BT dobara AUTO mat banao - user ne
+    # khud mitaya hai; manual BT&Save/save par suppression khud hat ti hai.
+    try:
+        _cleared = _bt_backfill_cleared_ids()
+        if _cleared:
+            ids = [i for i in ids if int(i) not in _cleared]
+    except Exception:
+        pass
     if not ids:
         return False
     with _BT_FILL_LOCK:
@@ -1146,8 +1230,11 @@ def save_strategy(req: StrategyRequest):
         saved_status = "created"
     # Save-time auto-BT fail ho gaya tha (data_pending / engine error)? ab
     # background worker baad me try karega taaki card "No BT yet" na dikhe.
+    # User ne abhi save/edit kiya hai -> delete-suppression is id se hata do
+    # (naye config ka BT auto banna chahiye).
     if _attach_res is None:
         try:
+            _bt_backfill_unclear(saved_id)
             ensure_saved_backtests([saved_id])
         except Exception:
             pass

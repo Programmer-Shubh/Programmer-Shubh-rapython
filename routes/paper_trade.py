@@ -654,13 +654,26 @@ def delete_all_trades():
             db.execute(f"DELETE FROM {_tbl}")
         except Exception:
             pass
+    # Suppression mark: backfill cleared BTs dobara na banaye (warna rows
+    # seconds me wapas aa jati thi - "delete ho jata hai, phir dikhta hai").
+    _suppressed = 0
+    try:
+        from routes.strategies import _bt_backfill_mark_cleared
+        _sids = [int(r.get("id") or 0)
+                 for r in (db.fetch_all("SELECT id FROM strategies") or [])]
+        _sids = [x for x in _sids if x]
+        _bt_backfill_mark_cleared(_sids)
+        _suppressed = len(_sids)
+    except Exception:
+        pass
     try:
         db.execute("UPDATE strategies SET last_backtest=NULL, "
                    "last_backtest_hash=NULL, last_backtest_at=NULL")
     except Exception:
         pass
     return {"status": "deleted_all", "removed_trades": removed,
-            "saved_backtests_cleared": True, "strategies_kept": True}
+            "saved_backtests_cleared": True, "strategies_kept": True,
+            "bt_backfill_suppressed": _suppressed}
 
 
 @router.delete("/{trade_id}")
