@@ -114,7 +114,8 @@ def _place_from_signal(data: dict, source: str = "webhook") -> dict:
             legs = data.get("legs")
             sl = float(data.get("stop_loss") or data.get("sl") or 1500)
             tp = float(data.get("take_profit") or data.get("target") or data.get("tp") or 1000)
-            return execute(legs, symbol, mode=mode, sl=sl, tp=tp)
+            return execute(legs, symbol, mode=mode, sl=sl, tp=tp,
+                           sl_unit=data.get("sl_unit"), tp_unit=data.get("tp_unit"))
         except Exception as e:
             return {"error": str(e)}
     # If strike missing, pick ATM from live spot

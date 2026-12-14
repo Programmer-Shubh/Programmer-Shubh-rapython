@@ -109,6 +109,74 @@ def test_tpsl_offsets_from_absolute_levels():
     assert _tpsl_offsets(100.13, 70.11, 140.18, "BUY") == (30.0, 40.05)
 
 
+def _mock_execution(monkeypatch, ref_price):
+    """execution_engine LIVE path with fake Fyers + fake limit-price ref."""
+    import core.services.execution_engine as ee
+    import routes.broker as rb
+
+    captured = {}
+
+    class _FakeFY:
+        def __init__(self, **kw):
+            self.access_token = "tok"
+
+        async def place_order(self, sym, txn, qty, order_type="MARKET", price=0,
+                              validity="DAY", stop_loss=0, take_profit=0, **kw):
+            captured.update({"symbol": sym, "txn": txn, "qty": qty,
+                             "order_type": order_type, "price": price,
+                             "validity": validity, "stop_loss": stop_loss,
+                             "take_profit": take_profit})
+            return {"success": True, "data": {"order_id": "O999"}}
+
+    class _FakeLive:
+        def get_spot_price(self, s):
+            return 26000.0
+
+        def get_live_spot(self, s):
+            return None
+
+    monkeypatch.setattr(ee, "LiveMarketData", lambda: _FakeLive())
+    monkeypatch.setattr(ee, "_broker_config", lambda n: {"access_token": "tok",
+                                                         "app_id": "T-100",
+                                                         "secret": "s"})
+    import core.services.broker_fyers as bf
+    monkeypatch.setattr(bf, "FyersV3", _FakeFY)
+
+    async def _fake_blp(*a, **k):
+        return ref_price
+
+    monkeypatch.setattr(rb, "_broker_limit_price", _fake_blp)
+    return ee, captured
+
+
+def test_execution_engine_live_attaches_broker_tpsl_offsets(monkeypatch):
+    """Auto/webhook LIVE: entry ke sath broker SL/TP OFFSETS jate hain.
+    Ref ₹200, SL ₹1950/(1×65)=30pt, TP ₹2600/65=40pt -> offsets 30/40."""
+    ee, cap = _mock_execution(monkeypatch, 200.0)
+    legs = [{"option_type": "CE", "transaction": "BUY", "lots": 1,
+             "strike": 26000, "expiry": "2026-12-15"}]
+    out = ee.execute(legs, "NIFTY", mode="FYERS", sl=1950, tp=2600,
+                     sl_unit="rs", tp_unit="rs")
+    assert out.get("order_id") == "O999", out
+    assert cap["order_type"] == "LIMIT" and cap["validity"] == "IOC"
+    assert cap["stop_loss"] == 30.0 and cap["take_profit"] == 40.0
+    assert out["tpsl_attached"] is True
+
+
+def test_execution_engine_live_no_ref_sends_zero_tpsl(monkeypatch):
+    """Ref price na mile (MARKET fail-open) to offsets 0 - galat distance
+    kabhi nahi bheja jata; attached flag False rehta hai."""
+    ee, cap = _mock_execution(monkeypatch, 0.0)
+    legs = [{"option_type": "CE", "transaction": "BUY", "lots": 1,
+             "strike": 26000, "expiry": "2026-12-15"}]
+    out = ee.execute(legs, "NIFTY", mode="FYERS", sl=1950, tp=2600,
+                     sl_unit="rs", tp_unit="rs")
+    assert out.get("order_id") == "O999", out
+    assert cap["order_type"] == "MARKET"
+    assert cap["stop_loss"] == 0 and cap["take_profit"] == 0
+    assert out["tpsl_attached"] is False
+
+
 def test_payload_rejects_bad_qty_and_limit_zero_price(monkeypatch):
     fy, cap = _mock_fy(monkeypatch)
     import asyncio

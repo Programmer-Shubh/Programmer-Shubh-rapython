@@ -4,7 +4,8 @@ from core.services.live_market_data import LiveMarketData
 from utils.helpers import get_lot_size, get_strike_step
 from core.services.transaction_costs import TransactionCosts
 
-def execute(legs: List[Dict], symbol: str, mode: str = "PAPER", sl: float = 1500, tp: float = 3000) -> Dict:
+def execute(legs: List[Dict], symbol: str, mode: str = "PAPER", sl: float = 1500, tp: float = 3000,
+            sl_unit=None, tp_unit=None) -> Dict:
     """legs: [{option_type, transaction, lots, strike_selection, otm_distance}]"""
     mode = mode.upper()
     if mode == "PAPER":
@@ -97,6 +98,8 @@ def execute(legs: List[Dict], symbol: str, mode: str = "PAPER", sl: float = 1500
             fy_sym = _fyers_symbol(symbol, expiry, float(strike or 0), _opt_l)
             import asyncio as _aio
 
+            _tpsl_holder = []
+
             async def _place_safe():
                 # SAFETY GUARD (live, user fix): safe LIMIT-IOC price mila to
                 # MARKET KABHI nahi. Reference = SHARED contract LTP (wahi
@@ -110,17 +113,46 @@ def execute(legs: List[Dict], symbol: str, mode: str = "PAPER", sl: float = 1500
                     _lp = float(await _blp(symbol, _opt_l, float(strike or 0), expiry, _txn_l) or 0)
                 except Exception:
                     _lp = 0.0
+                # BROKER-side SL/TP (user rule: live order ke sath SL/TP lage):
+                # manual live order jaisa hi - absolute level (sltp_premium_
+                # level, paper wali hi math) -> Fyers OFFSET points me
+                # (_tpsl_offsets, legType=1 place_order andar lagata hai).
+                # Ref price na ho to offsets 0 (kuch na bhejo, galat distance
+                # kabhi nahi). Webhook live par DB trade record banta hi
+                # nahi, isliye broker TPSL hi protection hai - double-exit
+                # ka sawal nahi.
+                _sl_off = 0.0
+                _tp_off = 0.0
+                if _lp > 0:
+                    try:
+                        from utils.helpers import sltp_premium_level as _lvl_e
+                        from routes.broker import _tpsl_offsets as _offs_e
+                        _lots_e = int(leg.get("lots", 1) or 1)
+                        _sl_lv = float(_lvl_e(_lp, float(sl or 0), _lots_e, lot,
+                                              _txn_l, True, unit=sl_unit) or 0)
+                        _tp_lv = float(_lvl_e(_lp, float(tp or 0), _lots_e, lot,
+                                              _txn_l, False, unit=tp_unit) or 0)
+                        _sl_off, _tp_off = _offs_e(_lp, _sl_lv, _tp_lv, _txn_l)
+                    except Exception:
+                        _sl_off = 0.0
+                        _tp_off = 0.0
+                _tpsl_holder.append((_sl_off, _tp_off))
                 if _lp > 0:
                     return await fy.place_order(fy_sym, _txn_l, qty, order_type="LIMIT",
                                                 price=max(0.05, round(_lp, 2)),
-                                                validity="IOC")
-                return await fy.place_order(fy_sym, _txn_l, qty, order_type="MARKET")
+                                                validity="IOC",
+                                                stop_loss=_sl_off, take_profit=_tp_off)
+                return await fy.place_order(fy_sym, _txn_l, qty, order_type="MARKET",
+                                            stop_loss=_sl_off, take_profit=_tp_off)
 
             res = _aio.run(_place_safe())
             if not res.get("success"):
                 return {"error": f"Fyers rejected order: {res.get('error')}"}
+            _so, _to = (_tpsl_holder[0] if _tpsl_holder else (0.0, 0.0))
             return {"mode": "LIVE", "broker": "fyers", "symbol": fy_sym,
-                    "order_id": (res.get("data") or {}).get("order_id", "")}
+                    "order_id": (res.get("data") or {}).get("order_id", ""),
+                    "tpsl_attached": bool(_so > 0 or _to > 0),
+                    "stop_loss_offset": _so, "take_profit_offset": _to}
         else:
             return {"error": f"Live broker {mode} not configured"}
     except Exception as e:
