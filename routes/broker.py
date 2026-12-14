@@ -2057,15 +2057,6 @@ async def place_live_order(req: LiveOrderRequest):
         # se pehle return kar do, taaki broker down/429 par dry_run preview
         # bhi 502 na de.
         if req.dry_run:
-            try:
-                from core.services.contract_pricer import price_source_detail
-                _det = price_source_detail(symbol, float(req.strike or 0),
-                                           str(req.option_type or "CE").upper(),
-                                           str(req.expiry or "")[:10] or "", fresh=False)
-            except Exception:
-                _det = {}
-            _ltp_price = float(_det.get("ltp") or 0)
-            _ltp_source = str(_det.get("source") or "none")
             return {"success": True, "dry_run": True,
                     "preview": {"broker": "fyers", "symbol": symbol,
                                 "strike": float(req.strike or 0),
@@ -2075,8 +2066,7 @@ async def place_live_order(req: LiveOrderRequest):
                                 "lot_size": get_lot_size(symbol),
                                 "quantity": max(1, int(req.quantity or 1)) * get_lot_size(symbol),
                                 "order_type": "MARKET", "product": "INTRADAY",
-                                "ltp": _round_tick(_ltp_price) if _ltp_price > 0 else 0,
-                                "price_source": _ltp_source,
+                                "ltp": 0, "price_source": "none",
                                 "note": "Preview only - nothing sent to broker."},
                     "note": "Preview only - nothing sent to broker."}
         # DATA-DRIVEN SL/TP (user rule 2026-11): a strategy-triggered order ALWAYS
