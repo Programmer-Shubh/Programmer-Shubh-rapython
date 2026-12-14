@@ -2053,6 +2053,32 @@ async def place_live_order(req: LiveOrderRequest):
         symbol = (req.symbol or "").upper()
         if not symbol:
             return {"error": "Symbol required"}
+        # dry_run check PEHLE - koi bhi network call (Fyers quote/contract/margin)
+        # se pehle return kar do, taaki broker down/429 par dry_run preview
+        # bhi 502 na de.
+        if req.dry_run:
+            try:
+                from core.services.contract_pricer import price_source_detail
+                _det = price_source_detail(symbol, float(req.strike or 0),
+                                           str(req.option_type or "CE").upper(),
+                                           str(req.expiry or "")[:10] or "", fresh=False)
+            except Exception:
+                _det = {}
+            _ltp_price = float(_det.get("ltp") or 0)
+            _ltp_source = str(_det.get("source") or "none")
+            return {"success": True, "dry_run": True,
+                    "preview": {"broker": "fyers", "symbol": symbol,
+                                "strike": float(req.strike or 0),
+                                "expiry": str(req.expiry or "")[:10],
+                                "side": str(req.transaction_type or "BUY").upper(),
+                                "lots": max(1, int(req.quantity or 1)),
+                                "lot_size": get_lot_size(symbol),
+                                "quantity": max(1, int(req.quantity or 1)) * get_lot_size(symbol),
+                                "order_type": "MARKET", "product": "INTRADAY",
+                                "ltp": _round_tick(_ltp_price) if _ltp_price > 0 else 0,
+                                "price_source": _ltp_source,
+                                "note": "Preview only - nothing sent to broker."},
+                    "note": "Preview only - nothing sent to broker."}
         # DATA-DRIVEN SL/TP (user rule 2026-11): a strategy-triggered order ALWAYS
         # uses the SL/TP saved on that strategy (DB), never a caller's hardcoded
         # default. Editing the value on the strategy card changes the next
@@ -2199,8 +2225,12 @@ async def place_live_order(req: LiveOrderRequest):
         except Exception as e:
             return {"error": f"Resolver missing: {str(e)[:120]}"}
         try:
-            _res = await resolve_contract(broker, _get_config(broker) or {},
-                                          symbol, exp_hint, strike, opt)
+            _res = await asyncio.wait_for(
+                resolve_contract(broker, _get_config(broker) or {},
+                                 symbol, exp_hint, strike, opt),
+                timeout=15.0)
+        except asyncio.TimeoutError:
+            return {"error": f"{broker} contract resolution timeout (15s) - Fyers/WAF slow, retry after some time"}
         except Exception as e:
             return {"error": f"{broker} resolution crashed: {str(e)[:150]}"}
         if not _res.get("ok"):
@@ -2460,12 +2490,18 @@ async def place_live_order(req: LiveOrderRequest):
                         # Quotes chale gaye -> neeche MARKET fail-open
                         _filled = None
                         break
-                    res = await fy.place_order(preview["symbol"], txn, broker_qty,
-                                               order_type="LIMIT",
-                                               price=max(0.05, _round_tick(_px_i)),
-                                               validity="IOC",
-                                               stop_loss=_tpsl_sl_off,
-                                               take_profit=_tpsl_tp_off)
+                    try:
+                        res = await asyncio.wait_for(
+                            fy.place_order(preview["symbol"], txn, broker_qty,
+                                           order_type="LIMIT",
+                                           price=max(0.05, _round_tick(_px_i)),
+                                           validity="IOC",
+                                           stop_loss=_tpsl_sl_off,
+                                           take_profit=_tpsl_tp_off),
+                            timeout=20.0)
+                    except asyncio.TimeoutError:
+                        return {"error": f"Fyers order request timeout (20s) - broker/WAF slow, retry after some time",
+                                "preview": preview}
                     if not res.get("success"):
                         return {"error": f"Fyers rejected order: {res.get('error') or res.get('data')}",
                                 "preview": preview, "broker_response": res.get("data", {})}
@@ -2506,8 +2542,14 @@ async def place_live_order(req: LiveOrderRequest):
             if _lp0 <= 0:
                 # LTP/model dono fail (na mili) -> fail-open purana MARKET:
                 # order entry ko block karna worse hai. Marked in attempts.
-                res = await fy.place_order(preview["symbol"], txn, broker_qty, order_type="MARKET",
-                                           stop_loss=_tpsl_sl_off, take_profit=_tpsl_tp_off)
+                try:
+                    res = await asyncio.wait_for(
+                        fy.place_order(preview["symbol"], txn, broker_qty, order_type="MARKET",
+                                       stop_loss=_tpsl_sl_off, take_profit=_tpsl_tp_off),
+                        timeout=20.0)
+                except asyncio.TimeoutError:
+                    return {"error": f"Fyers order request timeout (20s) - broker/WAF slow, retry after some time",
+                            "preview": preview}
                 if not res.get("success"):
                     return {"error": f"Fyers rejected order: {res.get('error') or res.get('data')}",
                             "preview": preview, "broker_response": res.get("data", {})}
