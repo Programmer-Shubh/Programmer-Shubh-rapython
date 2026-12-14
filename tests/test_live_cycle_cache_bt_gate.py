@@ -16,9 +16,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 os.environ.setdefault("DB_PATH", os.path.join("data", "ratrade.db"))
 
 
-def test_live_timeout_is_15s():
+def test_live_timeout_is_25s():
+    """User rule (14-12): 15s bahut kam tha - NIFTY eval 15s+ timeout ho jata
+    tha aur live order broker tak pahunchta hi nahi tha. 25s safety-net."""
     import core.services.auto_paper as ap
-    assert ap._LIVE_TIMEOUT_S == 15.0
+    assert ap._LIVE_TIMEOUT_S == 25.0
 
 
 def test_cycle_cache_fetches_symbol_once(monkeypatch):
@@ -173,6 +175,42 @@ def test_saved_bt_passes_and_logs_paper_mode(monkeypatch):
         assert len(out.get("placed") or []) == 1, out
         notes = " ".join(out.get("notes") or [])
         assert "gate PASS" in notes and "mode=paper" in notes, notes
+    finally:
+        db.execute("DELETE FROM paper_trades WHERE strategy_id=?", [sid])
+        db.execute("DELETE FROM strategies WHERE id=?", [sid])
+
+
+def test_both_on_paper_position_does_not_block_live(monkeypatch):
+    """User rule 14-12: PAPER+LIVE dono ON ho aur sirf PAPER position khuli ho
+    to LIVE entry block nahi hoti (sirf open LIVE position block karti hai).
+    Live OFF par paper position hamesha ki tarah block karti hai."""
+    from core.models.database import Database
+    db = Database.get_instance()
+    name = f"t-bothon-{os.urandom(4).hex()}"
+    bt = json.dumps({"run_id": "bt-both", "metrics": {
+        "total_trades": 8, "win_rate": 60.0, "net_pnl": 1000.0,
+        "profit_factor": 2.0}})
+    sid = _mk(db, name, bt_json=bt)
+    db.execute(
+        "INSERT INTO paper_trades (user_id, strategy_id, symbol, option_type,"
+        " strike_price, expiry_date, transaction_type, quantity, lot_size,"
+        " entry_price, entry_date, status, trade_mode)"
+        " VALUES (1,?, 'NIFTY','CE',26000,'2026-12-15','BUY',1,65,100,"
+        " '2026-12-14','open','paper')", [sid])
+    ap, called = _gate_setup(monkeypatch)
+    import routes.broker as rb
+    import routes.strategies as rs
+    monkeypatch.setattr(rs, "_strat_live_enabled", lambda db_, sid_: True)
+    monkeypatch.setattr(rb, "_real_token", lambda b: True)
+    try:
+        out = ap.place_for_strategy(sid, signal_check="intraday", timeframe="5m")
+        assert called["n"] == 1, (out, called)   # paper pos live ko block nahi
+        # Live OFF -> wahi paper position block karti hai
+        monkeypatch.setattr(rb, "_real_token", lambda b: False)
+        called["n"] = 0
+        out = ap.place_for_strategy(sid, signal_check="intraday", timeframe="5m")
+        assert called["n"] == 0, (out, called)
+        assert "open position running" in " ".join(out.get("notes") or [])
     finally:
         db.execute("DELETE FROM paper_trades WHERE strategy_id=?", [sid])
         db.execute("DELETE FROM strategies WHERE id=?", [sid])

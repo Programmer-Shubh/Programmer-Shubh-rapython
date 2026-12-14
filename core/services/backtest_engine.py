@@ -3689,8 +3689,14 @@ class BacktestEngine:
             return None
         try:
             sym = str(self.bt_symbol or "").upper()
-            key = (sym, str(getattr(self, "_cur_bar_time", "") or "").split(" ")[0],
-                   float(strike), str(option_type or "").upper())
+            _bar_d = str(getattr(self, "_cur_bar_time", "") or "").split(" ")[0]
+            if bool(getattr(self, "_live_signal_scan", False)):
+                # SCAN: ek contract ka LTP poore run me ek baar - bar_time ko
+                # key me rakhne se har bar par wahi contract dobara network
+                # se aata tha (budget 40 tak) = 15s timeout ka bada hissa.
+                # Signal detection ke liye same run ka same LTP kaafi hai.
+                _bar_d = ""
+            key = (sym, _bar_d, float(strike), str(option_type or "").upper())
         except Exception:
             return None
         cache = getattr(self, "_live_cache", None)
@@ -3876,8 +3882,10 @@ class BacktestEngine:
                             break
             except Exception:
                 val = None
-        if not val and _live_ok:
+        if not val and _live_ok and str(self.bt_symbol or "").upper() not in ("SENSEX", "BANKEX", "SENSEX50"):
             # Chain-map fallback (scan only): NSE proxy chain me jo expiry
+            # (NSE chain SENSEX/BANKEX kabhi nahi deta - BSE symbols ke liye
+            # ye tier sirf 6s waste karta tha, isliye skip.)
             # उपलब्ध ho (aksar sirf nearest weekly), usi ka असली LTP lo.
             # FINNIFTY par engine _expiry_for_date bhi monthly deta hai,
             # isliye upar wala branch match nahi hota tha - yeh wala pakadta

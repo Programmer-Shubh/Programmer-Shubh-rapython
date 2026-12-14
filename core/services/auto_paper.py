@@ -676,7 +676,7 @@ def _roll_legs_for_engine(legs, sym, today):
 # strategies "strategy timeout 5s - skipped" ho jati thin (0 trades).
 # 15s safety-net hai; asal speed per-cycle bars cache + parallel symbol
 # prefetch se aati hai (ek symbol ek baar fetch, sab strategies share).
-_LIVE_TIMEOUT_S = 15.0
+_LIVE_TIMEOUT_S = 25.0
 _LIVE_MAX_BARS = 100
 # Per-(strategy, timeframe) ka sabse naya EVALUATED closed bar. Live-worker
 # har 60s uthta hai; purana gate sirf bar-close ke 1-45s window me khulta tha,
@@ -1520,11 +1520,23 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                             "strike_snapped": None})
                         _done = True
                         continue
-                    notes.append(f"{s.get('name')}: LIVE fail ({str(_lres.get('error') or 'unknown')[:90]}) - paper par gayi")
+                    notes.append(f"{s.get('name')}: LIVE fail ({str(_lres.get('error') or 'unknown')[:160]}) - paper par gayi")
                 except Exception as e:
-                    notes.append(f"{s.get('name')}: LIVE crash ({str(e)[:90]}) - paper par gayi")
+                    notes.append(f"{s.get('name')}: LIVE crash ({str(e)[:160]}) - paper par gayi")
                 if _done:
                     continue
+                try:
+                    _has_open_paper = bool(db.fetch_one(
+                        "SELECT id FROM paper_trades WHERE strategy_id=? AND status='open' "
+                        "AND (trade_mode IS NULL OR trade_mode!='live') LIMIT 1", [sid]))
+                except Exception:
+                    _has_open_paper = False
+                if _has_open_paper:
+                    # Live fail + paper copy pehle se open: duplicate paper
+                    # entry mat lagao (BOTH ON me paper position live ko
+                    # block nahi karti, par double paper bhi nahi banega).
+                    notes.append(f"{s.get('name')}: paper copy already open - duplicate paper entry skip")
+                    return {"placed": placed, "notes": notes}
             req = TradeRequest(
                 symbol=sym, option_type=opt, strike=float(strike),
                 expiry=str(leg.get("expiry_date") or leg.get("expiry") or ""), date=today,
@@ -1706,11 +1718,45 @@ def place_for_strategy(sid, signal_check="daily", timeframe=None, cycle_cache=No
         # (rulebook: Sell 5, Buy 2; -1/blank = unlimited) respect hota hai -
         # backtest engine ke saath parity.
         n_today_count = 0
+        _open_paper = []
         try:
-            has_open = db.fetch_one(
-                "SELECT id FROM paper_trades WHERE strategy_id=? AND status='open' LIMIT 1", [sid])
-            if has_open:
+            _open_rows = db.fetch_all(
+                "SELECT id, trade_mode FROM paper_trades WHERE strategy_id=? AND status='open'",
+                [sid]) or []
+        except Exception:
+            _open_rows = None
+        if _open_rows is None:
+            try:
+                _ho = db.fetch_one(
+                    "SELECT id FROM paper_trades WHERE strategy_id=? AND status='open' LIMIT 1", [sid])
+                _open_rows = [dict(_ho, trade_mode="")] if _ho else []
+            except Exception:
+                _open_rows = []
+        _open_live = [r for r in _open_rows
+                      if str((r or {}).get("trade_mode") or "").lower() == "live"]
+        _open_paper = [r for r in _open_rows
+                       if str((r or {}).get("trade_mode") or "").lower() != "live"]
+        # Live ON hai ya nahi (same strict check jo execution karta hai) -
+        # sirf is guard ke liye, yahan execute wali variable available nahi.
+        _live_on_g = False
+        try:
+            from routes.strategies import _strat_live_enabled as _sle_g
+            from routes.broker import _real_token as _rt_g, BROKER_ORDER as _BO_g
+            if bool(_sle_g(db, sid)) and any(_rt_g(_b) for _b in _BO_g):
+                _live_on_g = True
+        except Exception:
+            _live_on_g = False
+        if _live_on_g:
+            # BOTH ON / LIVE ON (user rule 14-12): khuli PAPER position live
+            # entry ko block nahi karti - sirf khuli LIVE position.
+            if _open_live:
+                return {"placed": placed, "notes": [f"{s.get('name')}: open LIVE position #{_open_live[0].get('id')} running - skipped"]}
+        else:
+            if _open_paper:
                 return {"placed": placed, "notes": [f"{s.get('name')}: open position running - skipped"]}
+            if _open_live:
+                return {"placed": placed, "notes": [f"{s.get('name')}: open LIVE position running (live band hai) - skipped"]}
+        try:
             n_today = db.fetch_one(
                 "SELECT COUNT(*) as c FROM paper_trades WHERE strategy_id=? AND entry_date=?", [sid, today])
             n_today_count = int((n_today or {}).get("c", 0) or 0)
@@ -1916,7 +1962,7 @@ def live_signal_pass(min_interval=240):
                 except _cf_one.TimeoutError:
                     _timed_out = True
                     _res = {"placed": [],
-                            "notes": [f"strategy timeout {_LIVE_TIMEOUT_S:g}s - skipped"],
+                            "notes": [f"strategy timeout {_LIVE_TIMEOUT_S:g}s - skipped (agle cycle me retry hoga, bar mark nahi hua)"],
                             "_eval_ms": int((time.time() - _t0) * 1000)}
                 finally:
                     _ex1.shutdown(wait=False, cancel_futures=True)
