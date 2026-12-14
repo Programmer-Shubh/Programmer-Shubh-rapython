@@ -88,6 +88,42 @@ def test_ensure_skips_cleared_ids(monkeypatch):
     assert started == [[7]]
 
 
+class _FakeDB2(_FakeDB):
+    def __init__(self, last_backtest):
+        super().__init__()
+        self.last_backtest = last_backtest
+
+    def fetch_one(self, q, p=None):
+        if "SELECT last_backtest FROM strategies" in q:
+            return {"last_backtest": self.last_backtest}
+        return super().fetch_one(q, p)
+
+    def execute(self, q, p=None):
+        self.executes.append((q, list(p or [])))
+        if "settings" in q and p and len(p) >= 2:
+            self.settings[p[0]] = p[1]
+        if "UPDATE strategies SET last_backtest=" in q:
+            self.last_backtest = (p or [None])[0]
+        return 1
+
+
+def test_delete_bt_row_marks_suppression(monkeypatch):
+    """Per-row BT delete ke baad bhi backfill suppress ho (aakhri row delete
+    hone par trade_list khaali hoti thi aur poora BT rebuild ho jata tha)."""
+    res = {"metrics": {"total_trades": 2, "win_rate": 50.0, "net_pnl": 10.0},
+           "trade_list": [{"pnl": 10.0}, {"pnl": 0.0}]}
+    fake = _FakeDB2(json.dumps(res))
+    _patch(monkeypatch, fake)
+    import routes.paper_trade as pt
+    out = pt.delete_bt_trade(5, 1)
+    assert out.get("status") == "deleted", out
+    assert out.get("remaining") == 1, out
+    assert out.get("bt_backfill_suppressed") is True, out
+    assert json.loads(fake.settings.get("bt_backfill_cleared_ids") or "[]") == [5]
+    saved = json.loads(fake.last_backtest)
+    assert len(saved.get("trade_list") or []) == 1
+
+
 def test_delete_all_marks_suppression(monkeypatch):
     fake = _FakeDB()
     _patch(monkeypatch, fake)

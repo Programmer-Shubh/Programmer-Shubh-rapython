@@ -748,8 +748,17 @@ def delete_bt_trade(strategy_id: int, index: int):
                    [payload, int(strategy_id)])
     except Exception:
         pass
+    # Backfill suppression: user ne khud BT row(s) mitai hain - auto backfill
+    # unhe dobara na banaye (aakhri row delete hone par trade_list khaali ho
+    # jati thi aur backfill poora BT rebuild kar deta tha = "delete ke baad
+    # wapas"). Manual BT&Save/save par suppression khud hat ti hai.
+    try:
+        from routes.strategies import _bt_backfill_mark_cleared
+        _bt_backfill_mark_cleared([int(strategy_id)])
+    except Exception:
+        pass
     return {"status": "deleted", "strategy_id": int(strategy_id), "index": index,
-            "remaining": len(tl)}
+            "remaining": len(tl), "bt_backfill_suppressed": True}
 
 
 @router.post("/mode")
