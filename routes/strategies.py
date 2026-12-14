@@ -858,6 +858,9 @@ def bt_pill_text(bt) -> str:
     Used by Trade History rows so no surface can drift from the saved record."""
     if not isinstance(bt, dict) or bt.get("trades") is None:
         return ""
+    if int(bt.get("trades") or 0) == 0:
+        # 0 trades par win-rate/PF ka koi matlab nahi - 0.00 dikhana galat.
+        return f"0 trades • Win/PF — • {bt.get('stored_at') or 'saved'}"
     pf = bt.get("profit_factor")
     pf_t = "∞" if bt.get("profit_factor_infinite") else (str(pf) if pf is not None else "—")
     return (f"{int(bt.get('trades') or 0)} trades • ₹{float(bt.get('net_pnl') or 0):,.2f} • "

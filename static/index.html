@@ -2920,7 +2920,12 @@ let _lastOpenTrdHTML = null;
         const bt=s&&s.bt;
         if(!bt||bt.trades==null)return '<small class="text-muted">BT abhi save nahi hua — <span class="fw-bold">BT &amp; Save</span> dabao (ya auto-backtest chal raha hai)</small>';
         const pf=bt.profit_factor_infinite?'∞':(bt.profit_factor!=null?Number(bt.profit_factor).toFixed(2):'—');
-        const num=`<strong>${bt.trades} trades</strong> • <span class="${(bt.net_pnl||0)>=0?'price-up':'price-down'}">${F(bt.net_pnl||0)}</span> • Win ${bt.win_rate||0}% • PF ${pf}`;
+        // 0-trade BT par "Win 0% • PF 0.00" jhoota broken lagta hai - koi trade hi
+        // nahi hua to win-rate/PF ka matlab nahi; saaf reason dikhao.
+        const _zero=!(Number(bt.trades)||0);
+        const num=_zero
+            ?`<strong>0 trades</strong> • Win — • PF — <span class="badge bg-warning text-dark ms-1" style="font-size:10px" title="Is BT me koi trade nahi bana - option data coverage kam ho sakti hai ya config strict hai. BT & Save dobara chalao (ya data sync ke baad).">koi trade nahi mila</span>`
+            :`<strong>${bt.trades} trades</strong> • <span class="${(bt.net_pnl||0)>=0?'price-up':'price-down'}">${F(bt.net_pnl||0)}</span> • Win ${bt.win_rate||0}% • PF ${pf}`;
         const meta=`<br><small class="text-muted">${bt.stored_at||'saved'}${bt.run_id?(' • '+bt.run_id):''}</small>`;
         const stale=bt.stale_engine?'<span class="badge bg-danger ms-1" style="font-size:10px">purana engine</span>':'';
         return `<div class="mb-2 small">Saved BT: ${num}${_dsPill(bt.data_source_badge)}${stale}${compact?'':meta}</div>`;
