@@ -708,6 +708,27 @@ def _bt_has_saved_result(raw) -> bool:
         return False
 
 
+# 0-trade saved BT = data missing ke waqt bana khaali run. Use "saved" maan
+# lene se backfill dobara try hi nahi karta aur Saved-BT gate us strategy ko
+# permanently block kar deta hai (aaj 08:05 par 3 strategies isi se block
+# ho gayi thin). Aise results 30 min ke gap se retry hote hain.
+_BT_ZERO_RETRY_BY = {}
+_BT_ZERO_RETRY_S = 1800.0
+
+
+def _bt_has_real_result(raw) -> bool:
+    """Saved BT meaningful hai (total_trades > 0)? 0-trade result = nahi."""
+    try:
+        import json as _js
+        _x = _js.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(_x, dict):
+            return False
+        _n = (_x.get("metrics") or {}).get("total_trades")
+        return _n is not None and int(_n) > 0
+    except Exception:
+        return False
+
+
 def _generate_and_save_backtest(strategy_id) -> bool:
     """Ek strategy ka missing saved backtest run karke DB me likho.
     True = saved / pehle se tha, False = abhi data nahi ya error (retry karo)."""
@@ -717,8 +738,8 @@ def _generate_and_save_backtest(strategy_id) -> bool:
         row = db.fetch_one("SELECT * FROM strategies WHERE id=?", [strategy_id])
         if not row:
             return False
-        if _bt_summary(row):  # kisi aur path ne abhi save kar diya
-            return True
+        if _bt_has_real_result(row.get("last_backtest")):
+            return True  # asli saved BT pehle se hai (kisi aur path ne save kiya)
         req = _bt_request_from_row(row)
         if req is None:
             return False
@@ -742,11 +763,20 @@ def _generate_and_save_backtest(strategy_id) -> bool:
                 return False
         finally:
             _ex.shutdown(wait=False, cancel_futures=True)
-        if not isinstance(res, dict) or not ((res.get("metrics") or {}).get("total_trades") is not None):
-            return False  # data_pending / error -> agle refresh par phir try
+        _ntr = int((res.get("metrics") or {}).get("total_trades") or 0) if isinstance(res, dict) else 0
+        if not isinstance(res, dict) or _ntr <= 0:
+            # data_pending / error / 0-trade run: SAVE mat karo. 0-trade result
+            # save hone se strategy "BT hai" maan li jati thi aur Saved-BT gate
+            # hamesha fail hota tha. 30 min baad data theek hone par retry.
+            try:
+                import time as _tz
+                _BT_ZERO_RETRY_BY[int(strategy_id)] = _tz.time() + _BT_ZERO_RETRY_S
+            except Exception:
+                pass
+            return False
         # Race guard: run ke dauran kisi ne result save kar diya ho to na mitao.
         row2 = db.fetch_one("SELECT last_backtest FROM strategies WHERE id=?", [strategy_id])
-        if row2 and _bt_has_saved_result(row2.get("last_backtest")):
+        if row2 and _bt_has_real_result(row2.get("last_backtest")):
             return True
         # Delete-all guard: run ke dauran user ne history clear kar di ho to
         # result dobara mat likho (wahi "delete ke baad wapas" bug tha).
@@ -809,7 +839,9 @@ def _bt_fill_worker(ids):
             _res0 = None
         _BT_FILL_ATTEMPT_AT[_sid] = _t.time()
         if _res0 is False:
-            _BT_FILL_RETRY_BY[_sid] = _t.time() + 180.0
+            # 0-trade run ne 30-min retry set kiya ho use overwrite mat karo.
+            _BT_FILL_RETRY_BY[_sid] = max(float(_BT_FILL_RETRY_BY.get(_sid) or 0),
+                                         _t.time() + 180.0)
 
 
 def ensure_saved_backtests(strategy_ids=None) -> bool:
@@ -823,9 +855,20 @@ def ensure_saved_backtests(strategy_ids=None) -> bool:
         db = Database.get_instance()
         if strategy_ids is None:
             rows = db.fetch_all("SELECT id, last_backtest FROM strategies WHERE user_id=1") or []
-            ids = [int(r["id"]) for r in rows if not _bt_has_saved_result(r.get("last_backtest"))]
+            ids = [int(r["id"]) for r in rows if not _bt_has_real_result(r.get("last_backtest"))]
         else:
-            ids = [int(x) for x in (strategy_ids or []) if x]
+            # Explicit ids bhi tabhi jab unka saved BT 0-trade/absent ho -
+            # 0-trade result ko "hai" maan lena permanent block tha.
+            ids = []
+            for _i in (strategy_ids or []):
+                if not _i:
+                    continue
+                try:
+                    _rr = db.fetch_one("SELECT last_backtest FROM strategies WHERE id=?", [int(_i)])
+                except Exception:
+                    _rr = None
+                if _rr is None or not _bt_has_real_result(_rr.get("last_backtest")):
+                    ids.append(int(_i))
     except Exception:
         return False
     if not ids:
@@ -844,6 +887,7 @@ def ensure_saved_backtests(strategy_ids=None) -> bool:
         pending = [i for i in ids
                    if i not in _BT_FILL_INFLIGHT
                    and now >= float(_BT_FILL_RETRY_BY.get(i, 0) or 0)
+                   and now >= float(_BT_ZERO_RETRY_BY.get(i, 0) or 0)
                    and now - float(_BT_FILL_ATTEMPT_AT.get(i, 0) or 0) >= _BT_FILL_RETRY_S]
         if not pending:
             return False
@@ -1035,8 +1079,10 @@ def list_strategies():
     # Saved BT missing? Background worker abhi isi list ke liye chalao (data
     # ab fetch ho chuka ho to result save ho jayega). List response block nahi
     # hota - flag frontend ko batata hai ke thodi der baad refresh karna hai.
+    # 0-trade BT bhi "missing" hai: data theek hone par backfill dobara chal kar
+    # asli result save karega (warna Saved-BT gate wo strategy hamesha block).
     _missing_bt = [int(r["id"]) for r in rows
-                   if ((r.get("bt") or {}).get("trades") is None)]
+                   if not ((r.get("bt") or {}).get("trades") or 0)]
     try:
         _bt_fill_queued = ensure_saved_backtests(_missing_bt)
     except Exception:
