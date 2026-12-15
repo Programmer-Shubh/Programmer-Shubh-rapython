@@ -359,7 +359,14 @@ async def resolve_contract(broker: str, creds: dict, underlying: str,
         live_exps = []
         if (creds or {}).get("access_token"):
             try:
-                live_exps = await _fyers_expiries(fy)
+                import asyncio as _asr
+                # Fyers option-chain WAF/slowness par 2 paths x 30s = 60s+
+                # latak jata tha -> live order request timeout (15s) aur
+                # browser 60s cap par khali order book. 6s cap: expiry
+                # validation unavailable ho to constructed symbol se order
+                # aage jata hai (block se bacha - user rule: order time par
+                # broker tak pahunche).
+                live_exps = await _asr.wait_for(_fyers_expiries(fy), timeout=6.0)
             except Exception:
                 live_exps = []
         # STOCK + MONTHLY-INDEX: NIFTY ki weekly expiry list kabhi nahi

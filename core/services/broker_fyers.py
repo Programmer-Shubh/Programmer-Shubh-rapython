@@ -290,7 +290,10 @@ class FyersV3:
                 mode, egress_kw = modes[min(attempt - 1, len(modes) - 1)]
                 logger.info("Fyers %s %s attempt=%d/%d via %s",
                             method, path, attempt, retries, mode)
-                async with httpx.AsyncClient(timeout=30, **egress_kw) as client:
+                # 30s x attempts = 90s+ latak jata tha -> live order request
+                # timeout (browser 60s cap par khali order book). 12s per
+                # attempt: fast fail + clear reason, retry loop 3 attempts tak.
+                async with httpx.AsyncClient(timeout=12, **egress_kw) as client:
                     if method == "GET":
                         resp = await client.get(url, headers=headers)
                     elif method == "POST":
