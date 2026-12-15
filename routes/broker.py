@@ -2511,12 +2511,18 @@ async def place_live_order(req: LiveOrderRequest):
 
             async def _fy_fill_verify(oid):
                 """Fill verify: real average price + final status. FAILED
-                order par fake position NAHI likhenge."""
+                order par fake position NAHI likhenge.
+
+                PERF (user rule 15-12): 5 attempts x (1.2s + 12s HTTP) = 66s
+                -> order lagne ke baad request 502 ho jati thi (broker me
+                order tha par app ko pata nahi chalta tha). Ab 2 attempts,
+                3s HTTP cap: order record turant banega, fill price baad me
+                tick/order-book se update ho jayega."""
                 _px, _st, _row = None, "", None
-                for _i in range(5):
+                for _i in range(2):
                     try:
-                        await asyncio.sleep(1.2)
-                        _ob = await fy.get_order_book()
+                        await asyncio.sleep(0.8)
+                        _ob = await asyncio.wait_for(fy.get_order_book(), timeout=3.0)
                         _rows = ((_ob or {}).get("data") or {}).get("orderBook") or []
                         for _r0 in (_rows if isinstance(_rows, list) else []):
                             if not isinstance(_r0, dict):
