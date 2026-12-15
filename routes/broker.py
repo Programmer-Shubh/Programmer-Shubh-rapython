@@ -2671,7 +2671,12 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 broker_ref = preview["symbol"]
                 _order_attempts.append({"order_id": order_id, "order_type": "MARKET"})
                 await _fy_persist()
-                _fill_px, _st, _row = await _fy_fill_verify(order_id)
+                if fast:
+                    # Order broker me gaya - fill verify 6s+ mat karo,
+                    # response turant do. Asli fill tick se update hoga.
+                    _fill_px, _st, _row = None, "", None
+                else:
+                    _fill_px, _st, _row = await _fy_fill_verify(order_id)
                 if _fy_is_reject(_st):
                     _rsn = str((_row or {}).get("statusMessage") or (_row or {}).get("message")
                                or (_row or {}).get("remarks") or _st)
@@ -2759,15 +2764,16 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             adj = _round_tick(_px_src)
         else:
             adj = 0.0
-            try:
-                from core.services.contract_pricer import entry_price as _shared_entry
-                _adj2, _src2 = _shared_entry(symbol, strike, opt, exp_ymd, side=txn, fresh=True)
-                if _adj2 and float(_adj2) > 0:
-                    adj = _round_tick(float(_adj2))
-                    _price_source = _src2 or "shared-pricer"
-            except Exception:
-                adj = 0.0
-            if adj <= 0:
+            if not fast:
+                try:
+                    from core.services.contract_pricer import entry_price as _shared_entry
+                    _adj2, _src2 = _shared_entry(symbol, strike, opt, exp_ymd, side=txn, fresh=True)
+                    if _adj2 and float(_adj2) > 0:
+                        adj = _round_tick(float(_adj2))
+                        _price_source = _src2 or "shared-pricer"
+                except Exception:
+                    adj = 0.0
+            if adj <= 0 and not fast:
                 premium = None
                 try:
                     premium = LiveMarketData().get_option_ltp(symbol, strike, opt, exp_ymd, fresh=True)
@@ -2786,6 +2792,11 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 premium = TransactionCosts.apply_fill_slippage(float(premium), txn, is_live=True)
                 adj = _round_tick(float(premium))
                 _price_source = "model"
+            if fast and adj <= 0:
+                # Order broker me gaya par quote slow tha - position record
+                # abhi bana do (price 0 = pending), tick se update hoga.
+                adj = 0.0
+                _price_source = "pending-quote"
         costs = TransactionCosts.calculate(adj * lots * lot, txn == "SELL", is_live=True)
         import datetime as _dt
         tm = TradeModel()
