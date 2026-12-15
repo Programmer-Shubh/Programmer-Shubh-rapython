@@ -89,6 +89,16 @@ async def egress_test():
         except Exception as e:
             out["proxy_ok"] = False
             out["proxy_error"] = str(e)[:200]
+            # Snipy proxy 429/407 aksar EXCEPTION ke rup me aata hai
+            # ("429 Too Many Requests" message, status_code nahi) - yahan
+            # bhi 30 min direct mode trigger karo (auto-recover).
+            if "429" in str(e) or "407" in str(e):
+                try:
+                    from core.services.egress_proxy import mark_proxy_407
+                    mark_proxy_407()
+                    out["auto_direct_mode"] = "proxy disabled 30 min (auto-recover)"
+                except Exception:
+                    pass
         try:
             async with httpx.AsyncClient(timeout=15) as cl:
                 r2 = await cl.get("https://api.ipify.org?format=json")
