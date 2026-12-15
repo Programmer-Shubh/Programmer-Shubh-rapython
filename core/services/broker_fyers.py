@@ -368,7 +368,7 @@ class FyersV3:
                         "Fyers %s %s returned %d: %s",
                         method, path, resp.status_code, error_msg,
                     )
-                    if attempt < retries and resp.status_code >= 500:
+                    if attempt < _attempts and resp.status_code >= 500:
                         await asyncio.sleep(2 ** attempt)
                         continue
                     return {"success": False, "data": body, "error": error_msg}
@@ -377,8 +377,17 @@ class FyersV3:
                 return {"success": True, "data": body, "error": ""}
 
             except httpx.TimeoutException:
-                logger.warning("Fyers %s %s timed out attempt=%d", method, path, attempt)
-                if attempt < retries:
+                logger.warning("Fyers %s %s timed out attempt=%d via %s",
+                               method, path, attempt, mode)
+                # Proxy mode par timeout = proxy dead/slow -> 30 min direct
+                # mode (auto-recover). Ye 407 ke alawa dusra failure mode hai.
+                if mode == "egress-proxy":
+                    try:
+                        from core.services.egress_proxy import mark_proxy_407
+                        mark_proxy_407()
+                    except Exception:
+                        pass
+                if attempt < _attempts:
                     await asyncio.sleep(2 ** attempt)
                     continue
                 return {
