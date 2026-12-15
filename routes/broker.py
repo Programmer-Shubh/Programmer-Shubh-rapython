@@ -2116,7 +2116,7 @@ async def live_diagnose(symbol: str = "NIFTY", strike: float = 25850,
 
 
 @router.post("/place-live")
-async def place_live_order(req: LiveOrderRequest):
+async def place_live_order(req: LiveOrderRequest, fast: int = 0):
     """REAL live order execution (real money). Safety chain:
     1. dry_run=true -> only previews the exact broker payload, sends nothing.
     2. Global kill-switch: live_trading_enabled must be ON (Brokers tab).
@@ -2259,25 +2259,28 @@ async def place_live_order(req: LiveOrderRequest):
                 exp_ymd_f = _exp_hint
         else:
             exp_ymd_f = ""
-        try:
-            from utils.helpers import check_min_premium as _cmp3
-            from core.services.contract_pricer import get_contract_ltp as _gcl
-            _px3 = 0.0
+        # fast=1: Fyers quote API abhi 27s+ lataka hai -> yahan sync
+        # get_contract_ltp() call skip (order broker tak pahunchna zaroori).
+        if not fast:
             try:
-                _px3 = float(_gcl(symbol, strike, opt, exp_ymd_f, fresh=True) or 0)
-            except Exception:
+                from utils.helpers import check_min_premium as _cmp3
+                from core.services.contract_pricer import get_contract_ltp as _gcl
                 _px3 = 0.0
-            if _px3 <= 0:
                 try:
-                    from core.models.trade_model import TradeModel as _TM3
-                    _px3 = float(_TM3().get_option_premium(symbol, opt, strike, exp_ymd_f) or 0)
+                    _px3 = float(_gcl(symbol, strike, opt, exp_ymd_f, fresh=True) or 0)
                 except Exception:
                     _px3 = 0.0
-            _merr3 = _cmp3(_px3, opt) if _px3 > 0 else None
-            if _merr3:
-                return {"error": _merr3}
-        except Exception:
-            pass
+                if _px3 <= 0:
+                    try:
+                        from core.models.trade_model import TradeModel as _TM3
+                        _px3 = float(_TM3().get_option_premium(symbol, opt, strike, exp_ymd_f) or 0)
+                    except Exception:
+                        _px3 = 0.0
+                _merr3 = _cmp3(_px3, opt) if _px3 > 0 else None
+                if _merr3:
+                    return {"error": _merr3}
+            except Exception:
+                pass
         exp_hint = req.expiry or "weekly"
         # Broker choice
         want = (req.broker or "").lower()
@@ -2297,10 +2300,19 @@ async def place_live_order(req: LiveOrderRequest):
         except Exception as e:
             return {"error": f"Resolver missing: {str(e)[:120]}"}
         try:
-            _res = await asyncio.wait_for(
-                resolve_contract(broker, _get_config(broker) or {},
-                                 symbol, exp_hint, strike, opt),
-                timeout=6.0)
+            if fast:
+                # Constructed symbol turant - Fyers expiry list 9s+ slow.
+                from core.services.symbol_resolver import _fyers_symbol as _cfs2, order_expiry as _coe2
+                _fe = _coe2(symbol, exp_hint or "weekly")
+                _res = {"ok": True,
+                        "refs": {"symbol": _cfs2(symbol, _fe, strike, opt)},
+                        "expiry_used": _fe, "source": "fast-constructed",
+                        "available_expiries": []}
+            else:
+                _res = await asyncio.wait_for(
+                    resolve_contract(broker, _get_config(broker) or {},
+                                     symbol, exp_hint, strike, opt),
+                    timeout=6.0)
         except asyncio.TimeoutError:
             # Fyers expiry list slow/WAF -> constructed symbol fallback:
             # order ko validation ke intezaar me rokna zyada nuksaan deta
@@ -2337,7 +2349,7 @@ async def place_live_order(req: LiveOrderRequest):
         # ---- PRE-FLIGHT margin check (REAL MONEY, Fyers) ----
         # Available margin 0 hai to order broker tak bhejna hi nahi - warna
         # har signal par ek REJECTED order (aaj 12 orders aise hi gaye).
-        if not req.dry_run and broker == "fyers":
+        if not req.dry_run and broker == "fyers" and not fast:
             try:
                 _am = await asyncio.wait_for(_fyers_available_margin(), timeout=4.0)
                 if _am is not None and float(_am) <= 0:
@@ -2610,7 +2622,13 @@ async def place_live_order(req: LiveOrderRequest):
                                             "buffer_mult": _mult or 1, "cross": _cross,
                                             "validity": "IOC"})
                     await _fy_persist()
-                    _fill_px, _st, _row = await _fy_fill_verify(order_id)
+                    if fast:
+                        # Order broker me gaya - abhi response do (fill verify
+                        # 6s+ aur delay). Position record limit-price se banega,
+                        # asli fill tick/order-book se update ho jayega.
+                        _fill_px, _st, _row = None, "", None
+                    else:
+                        _fill_px, _st, _row = await _fy_fill_verify(order_id)
                     if _fy_is_reject(_st):
                         _rsn = str((_row or {}).get("statusMessage") or (_row or {}).get("message")
                                    or (_row or {}).get("remarks") or _st)
