@@ -2393,13 +2393,16 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         # chala jata tha.
         _ltp_price = 0.0
         _ltp_source = "none"
-        try:
-            from core.services.contract_pricer import price_source_detail
-            _det = price_source_detail(symbol, strike, opt, exp_ymd, fresh=False)
-            _ltp_price = float(_det.get("ltp") or 0)
-            _ltp_source = str(_det.get("source") or "none")
-        except Exception:
-            pass
+        # fast=1: price_source_detail() sync Fyers quote hai (diagnose me
+        # 27s) - skip. MARKET order ko LTP ki zarurat nahi.
+        if not fast:
+            try:
+                from core.services.contract_pricer import price_source_detail
+                _det = price_source_detail(symbol, strike, opt, exp_ymd, fresh=False)
+                _ltp_price = float(_det.get("ltp") or 0)
+                _ltp_source = str(_det.get("source") or "none")
+            except Exception:
+                pass
         # Strategy-compatible LIMIT price (saral rule Ab SAB live brokers -
         # Fyers bhi - LIMIT-IOC buffered price par order bhejte hain; MARKET
         # sirf price na milne par fail-open fallback hai).
