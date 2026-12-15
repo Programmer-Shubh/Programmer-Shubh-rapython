@@ -2037,17 +2037,18 @@ def strategy_backtest(strat_id: int, refresh: int = 0, sl: float = None, tp: flo
         if not legs:
             return {"error": "Is strategy me koi leg nahi - pehle leg add karke save karo"}
         from routes.strategy_builder import BacktestRequest, _run_backtest_core
-        # Empty dates (purani rows) -> last 60 days IST (stale hardcoded
-        # 2026-08 default par INSUFFICIENT aata tha, button "dead" lagta tha).
+        # Empty dates (purani rows) -> USER RULE (15-12): end = yesterday,
+        # start = 20 din pahle. Frontend (_defaultDateRange) se match. Pehle
+        # 60-day fallback tha - UI ke 20-din default se alag (confusing).
         _sd = (row.get("start_date") or "")[:10]
         _ed = (row.get("end_date") or "")[:10]
         if not _sd or not _ed:
             try:
                 from datetime import datetime as _dti, timedelta as _tdi, timezone as _tzi
                 _ist = _tzi(_tdi(hours=5, minutes=30))
-                _now = _dti.now(_ist).date()
-                _ed = _ed or _now.strftime("%Y-%m-%d")
-                _sd = _sd or (_now - _tdi(days=60)).strftime("%Y-%m-%d")
+                _yesterday = _dti.now(_ist).date() - _tdi(days=1)
+                _ed = _ed or _yesterday.strftime("%Y-%m-%d")
+                _sd = _sd or (_yesterday - _tdi(days=20)).strftime("%Y-%m-%d")
             except Exception:
                 _sd = _sd or "2026-08-01"
                 _ed = _ed or "2026-08-20"

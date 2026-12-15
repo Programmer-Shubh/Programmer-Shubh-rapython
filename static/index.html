@@ -1753,8 +1753,10 @@ let _lastOpenTrdHTML = null;
         // SINGLE source of truth: Trade Setup form (r-*) + multi-leg override + advanced extras
         const _syms=rSyms();
         const sym=(_syms[0]||'NIFTY').toUpperCase();
-        const s=document.getElementById('r-start')?.value||'', e=document.getElementById('r-end')?.value||'';
-        if(!s||!e){alert('Select start and end date');return null;}
+        // Auto dates: kabhi 'Select start and end date' alert mat dikhao —
+        // khali hon to yesterday/20-din-pehle se bhar do (user rule 15-12).
+        const _dr=_ensureDates('r-start','r-end');
+        const s=document.getElementById('r-start')?.value||_dr.start, e=document.getElementById('r-end')?.value||_dr.end;
         const lots=parseInt(document.getElementById('r-lots')?.value)||1;
         const sA=_amtVal('s-sl',0);const sl=sA.v;const slUnit=sA.u;
         const tA=_amtVal('s-tp',0);const tp=tA.v;const tpUnit=tA.u;
@@ -3159,7 +3161,15 @@ let _lastOpenTrdHTML = null;
     // Default date range (user rule): end = aaj se 2 din PEHLE, start = end se
     // 20 din pehle. Local date use hoti hai - toISOString UTC tha isliye IST
     // 00:00-05:29 me ek din pehle ki date aa jati thi.
-    function _defaultDateRange(){const end=new Date(Date.now()-2*86400000);const start=new Date(end.getTime()-20*86400000);return {start:_ymdLocal(start),end:_ymdLocal(end)};}
+    function _defaultDateRange(){/* USER RULE (15-12): end = yesterday (today-1), start = 20 din pahle. Ye helper date validation se PEHLE call hota hai taaki kabhi 'Select start and end date' alert na aaye. */const end=new Date(Date.now()-1*86400000);const start=new Date(end.getTime()-20*86400000);return {start:_ymdLocal(start),end:_ymdLocal(end)};}
+    // Har date-input pair ko auto-fill karo (alert kabhi na dikhao)
+    function _ensureDates(startId, endId){try{
+        const {start,end}=_defaultDateRange();
+        const a=document.getElementById(startId), b=document.getElementById(endId);
+        if(a&&!a.value)a.value=start;
+        if(b&&!b.value)b.value=end;
+        return {start:a?a.value:start, end:b?b.value:end};
+    }catch(e){const d=_defaultDateRange();return d;}}
     function posFillDates(){try{
         const {start,end}=_defaultDateRange();
         const es=document.getElementById('eb-start'), ee=document.getElementById('eb-end');
@@ -3500,7 +3510,9 @@ let _lastOpenTrdHTML = null;
     function posReq(){
         // SINGLE SOURCE: Easy Builder (eb-*) — symbol/dates/SL/TP/mode/indicators.
         // Legs: multi-leg table se; koi leg na ho to Easy Builder ki single leg.
-        const sym=posSymbol(), s=document.getElementById('eb-start')?.value||'', e=document.getElementById('eb-end')?.value||'';
+        // Auto dates: Easy Builder me bhi khali dates auto-fill (alert nahi).
+        const _drPos=_ensureDates('eb-start','eb-end');
+        const sym=posSymbol(), s=document.getElementById('eb-start')?.value||_drPos.start, e=document.getElementById('eb-end')?.value||_drPos.end;
         const sl=Math.max(0,parseFloat(document.getElementById('eb-sl')?.value||'0')||0), tp=Math.max(0,parseFloat(document.getElementById('eb-tp')?.value||'0')||0);
         const _prevRisk=(window._posSavedRisk&&typeof window._posSavedRisk==='object')?window._posSavedRisk:{};
         try{const els=document.getElementById('eb-sl');if(els&&parseFloat(els.value)<0)els.value=0;}catch(e){}
@@ -5443,9 +5455,10 @@ def run(data):
     function pyLoadPremium(){if(confirm('Editor me jo code hai wo replace ho jayega. Continue?')===false)return;document.getElementById('py-code').value=PY_PREMIUM_CODE;document.getElementById('py-code').scrollIntoView({block:'center'});}
     async function pyRunBacktest(){
         const btn=document.getElementById('py-run');const orig=btn.innerHTML;btn.innerHTML='<span class="spinner"></span> Running...';
-        const body={code:document.getElementById('py-code').value,symbol:document.getElementById('py-sym').value||'NIFTY',start_date:document.getElementById('py-start').value,end_date:document.getElementById('py-end').value,initial_capital:parseFloat(document.getElementById('py-cap').value)||20000};
+        // Auto dates: Python sandbox me bhi (alert nahi).
+        const _drPy=_ensureDates('py-start','py-end');
+        const body={code:document.getElementById('py-code').value,symbol:document.getElementById('py-sym').value||'NIFTY',start_date:document.getElementById('py-start').value||_drPy.start,end_date:document.getElementById('py-end').value||_drPy.end,initial_capital:parseFloat(document.getElementById('py-cap').value)||20000};
         if(!body.code.trim()){btn.innerHTML=orig;alert('Paste your Python strategy code first (or Load Template)');return;}
-        if(!body.start_date||!body.end_date){btn.innerHTML=orig;alert('Select start and end date');return;}
         document.getElementById('py-results').classList.remove('hidden');
         document.getElementById('py-metrics').innerHTML='<p class="text-muted p-2">Running in secure sandbox (up to 30s)...</p>';
         document.getElementById('py-tl').innerHTML='';document.getElementById('py-logs').textContent='';
