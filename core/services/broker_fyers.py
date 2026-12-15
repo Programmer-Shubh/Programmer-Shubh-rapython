@@ -319,7 +319,11 @@ class FyersV3:
                 # broker ne response nahi diya. Agle mode (direct) par turant
                 # retry - sirf GET/quote (order ke liye 1 attempt, duplicate
                 # risk). Ye "407 Proxy Authentication Required" wala bug hai.
-                if resp.status_code == 407:
+                if resp.status_code in (407, 429):
+                    # 429 yahan aksar EGRESS PROXY (snipy free plan) ka hota
+                    # hai, Fyers ka nahi - egress-test ne proof diya
+                    # (proxy_error: 429, direct_ip: OK). Dono 407 aur 429
+                    # par 30 min direct mode - auto-recover.
                     try:
                         from core.services.egress_proxy import mark_proxy_407
                         mark_proxy_407()   # 30 min direct mode (auto-recover)

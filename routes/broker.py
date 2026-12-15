@@ -74,6 +74,15 @@ async def egress_test():
                                    "kite" in (r.text or "").lower())
                 if not out["proxy_ok"]:
                     out["proxy_detail"] = f"HTTP {r.status_code} {(r.text or '')[:120]}"
+                    # 407 (auth expire) ya 429 (snipy free-plan limit) par
+                    # proxy 30 min ke liye band - saare broker calls direct.
+                    if r.status_code in (407, 429):
+                        try:
+                            from core.services.egress_proxy import mark_proxy_407
+                            mark_proxy_407()
+                            out["auto_direct_mode"] = "proxy disabled 30 min (auto-recover)"
+                        except Exception:
+                            pass
             else:
                 out["proxy_ok"] = False
                 out["proxy_detail"] = "proxy off"
