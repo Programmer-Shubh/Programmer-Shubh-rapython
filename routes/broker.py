@@ -2300,9 +2300,18 @@ async def place_live_order(req: LiveOrderRequest):
             _res = await asyncio.wait_for(
                 resolve_contract(broker, _get_config(broker) or {},
                                  symbol, exp_hint, strike, opt),
-                timeout=15.0)
+                timeout=6.0)
         except asyncio.TimeoutError:
-            return {"error": f"{broker} contract resolution timeout (15s) - Fyers/WAF slow, retry after some time"}
+            # Fyers expiry list slow/WAF -> constructed symbol fallback:
+            # order ko validation ke intezaar me rokna zyada nuksaan deta
+            # hai (user: order time par broker tak jaye).
+            from core.services.symbol_resolver import _fyers_symbol as _cfs, order_expiry as _coe
+            _fb_exp = _coe(symbol, exp_hint or "weekly")
+            _res = {"ok": True,
+                    "refs": {"symbol": _cfs(symbol, _fb_exp, strike, opt)},
+                    "expiry_used": _fb_exp,
+                    "source": "constructed-fallback",
+                    "available_expiries": []}
         except Exception as e:
             return {"error": f"{broker} resolution crashed: {str(e)[:150]}"}
         if not _res.get("ok"):
@@ -2384,7 +2393,14 @@ async def place_live_order(req: LiveOrderRequest):
         # sirf price na milne par fail-open fallback hai).
         _limit_px = None
         try:
-            _limit_px = await _broker_limit_price(symbol, opt, strike, exp_ymd, txn)
+            # Fyers quote API abhi 27s+ lataka hai (diagnose se proof) ->
+            # LIMIT price ka intezaar na karo. 5s cap, warna MARKET
+            # fail-open se order turant broker tak jayega (user rule:
+            # order time par pahunche, thoda slippage se bacha).
+            import asyncio as _adl
+            _limit_px = await _adl.wait_for(
+                _broker_limit_price(symbol, opt, strike, exp_ymd, txn),
+                timeout=5.0)
         except Exception:
             _limit_px = None
         if _limit_px:
