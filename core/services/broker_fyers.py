@@ -288,7 +288,12 @@ class FyersV3:
         # 'IP not whitelisted' fix), transport fail par direct fallback.
         modes = self._egress_modes()
 
-        for attempt in range(1, retries + 1):
+        # ORDER SAFETY (15-12): order POST ("/orders") ko sirf EK attempt —
+        # 3 retries = duplicate broker order ka khata risk. Par GET/quote
+        # ke liye 3 attempts chahiye (proxy 407 -> direct fallback).
+        _is_order = (method == "POST" and "orders" in str(path))
+        _attempts = 1 if _is_order else max(retries, len(modes))
+        for attempt in range(1, _attempts + 1):
             try:
                 mode, egress_kw = modes[min(attempt - 1, len(modes) - 1)]
                 logger.info("Fyers %s %s attempt=%d/%d via %s",
@@ -309,6 +314,23 @@ class FyersV3:
                         raise FyersV3Error(f"Unsupported method: {method}")
 
                 body = resp.json()
+
+                # Egress proxy 407 (auth expire/galat) = TRANSPORT failure,
+                # broker ne response nahi diya. Agle mode (direct) par turant
+                # retry - sirf GET/quote (order ke liye 1 attempt, duplicate
+                # risk). Ye "407 Proxy Authentication Required" wala bug hai.
+                if resp.status_code == 407:
+                    try:
+                        from core.services.egress_proxy import mark_proxy_407
+                        mark_proxy_407()   # 30 min direct mode (auto-recover)
+                    except Exception:
+                        pass
+                    if attempt < _attempts:
+                        logger.warning("Fyers %s: egress 407, switching to %s",
+                                       path, modes[min(attempt, len(modes)-1)][0])
+                        continue
+                    return {"success": False, "data": {},
+                            "error": "Proxy 407 (auth expire) - direct mode 30 min, retry karo"}
 
                 if resp.status_code == 401:
                     logger.warning("Fyers token expired or invalid")

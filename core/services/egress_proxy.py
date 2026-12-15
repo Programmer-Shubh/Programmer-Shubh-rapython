@@ -31,6 +31,26 @@ logger = logging.getLogger(__name__)
 SETTING_KEY = "egress_proxy"
 _PROXY_ENV = ("EGRESS_PROXY_URL", "EGRESS_PROXY_TOKEN", "EGRESS_PROXY_IP",
               "EGRESS_PROXY_ENABLED")
+# Auto-disable: 407 (proxy auth expire) par 30 min tak proxy band —
+# saare broker calls direct chale jate hain. Baad me khud wapas try.
+_SKIP_KEY = "egress_proxy_skip_until"
+
+
+def mark_proxy_407():
+    """Proxy auth fail (407) par 30 min direct mode. Auto-recover."""
+    import time as _t
+    try:
+        from core.models.database import Database
+        db = Database.get_instance()
+        until = str(int(_t.time()) + 1800)
+        n = db.execute("UPDATE settings SET setting_value=? WHERE setting_key=?",
+                       [until, _SKIP_KEY])
+        if not n:
+            db.execute("INSERT INTO settings (setting_key,setting_value) VALUES (?,?)",
+                       [_SKIP_KEY, until])
+    except Exception:
+        pass
+
 
 
 def cfg() -> dict:
@@ -67,6 +87,18 @@ def cfg() -> dict:
         out["enabled"] = bool(out.get("url") and out.get("token"))
     out["configured"] = bool(out.get("enabled") and out.get("url") and
                              out.get("token"))
+    if out["configured"]:
+        try:
+            import time as _t
+            from core.models.database import Database
+            _skip = Database.get_instance().fetch_one(
+                "SELECT setting_value FROM settings WHERE setting_key=?",
+                [_SKIP_KEY])
+            if _skip and float(_skip.get("setting_value") or 0) > _t.time():
+                out["configured"] = False
+                out["skip_reason"] = "proxy 407 - direct mode (auto-recover)"
+        except Exception:
+            pass
     return out
 
 
