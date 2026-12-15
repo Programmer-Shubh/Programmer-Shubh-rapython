@@ -2339,7 +2339,7 @@ async def place_live_order(req: LiveOrderRequest):
         # har signal par ek REJECTED order (aaj 12 orders aise hi gaye).
         if not req.dry_run and broker == "fyers":
             try:
-                _am = await _fyers_available_margin()
+                _am = await asyncio.wait_for(_fyers_available_margin(), timeout=4.0)
                 if _am is not None and float(_am) <= 0:
                     return {"error": ("Fyers account me available margin 0 hai - order broker tak "
                                        "bheja hi nahi (broker par reject hota). Fyers app/portal me "

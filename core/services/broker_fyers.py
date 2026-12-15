@@ -46,7 +46,10 @@ class FyersV3:
     AUTH_URL = "https://api-t1.fyers.in/api/v3/generate-authcode"
     TOKEN_URL = "https://api-t1.fyers.in/api/v3/validate-authcode"
     REFRESH_URL = "https://api-t1.fyers.in/api/v3/validate-refresh-token"
-    MAX_RETRIES = 3
+    # ORDER SAFETY (user rule 15-12): order POST par 3 retries = duplicate
+    # order ka khata risk + 3x12s=36s latency (Render 60s edge -> 502).
+    # Order sirf EK baar bheja jata hai; fail par clear error, retry caller.
+    MAX_RETRIES = 1
     # Fyers App ID format = "<appId>-<appType>" (e.g. ABCDEFGH-100 for web apps).
     # Without the suffix the API answers "invalid clientId" on the login page.
     DEFAULT_APP_TYPE = "100"
