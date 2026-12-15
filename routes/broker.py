@@ -2365,6 +2365,43 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         exp_ymd = _res.get("expiry_used", "")
         _refs = _res.get("refs", {})
         _tt = str(req.trade_type or "intraday").lower()
+        # ---- FAST MODE: use local model_premium (0.1s) instead of 27s+ Fyers quote ----
+        if fast:
+            from utils.helpers import model_premium, get_lot_size, get_strike_step
+            _lot = max(1, int(req.quantity or 1))
+            _step = get_strike_step(symbol)
+            _strike = float(req.strike or 0)
+            _al = _strike if _strike > 0 else 768.0
+            _ref_px = model_premium(_al, _al, 0.3, opt, symbol)
+            _ltp_price = float(_ref_px or 0)
+            _ltp_source = "model-premium"
+            _limit_px = None  # skip LIMIT-IOC in fast mode -> pure MARKET
+            _tpsl_sl = 0.0
+            _tpsl_tp = 0.0
+            _tpsl_sl_off = 0.0
+            _tpsl_tp_off = 0.0
+            _tpsl_native = False
+            # Compute SL/TP offsets from model premium (points from entry)
+            try:
+                from utils.helpers import sltp_premium_level as _sltp_level
+                _buy = str(req.transaction_type or "BUY").upper() != "SELL"
+                _sl = float(req.stop_loss or 0)
+                _tp = float(req.take_profit or 0)
+                if _buy:
+                    _tpsl_sl_off, _tpsl_tp_off = _sltp_level(_ref_px, _sl, _lot, lot, txn, True, unit="points")
+                    if _tpsl_sl_off > 0: _tpsl_sl_off = round(_tpsl_sl_off, 2)
+                    if _tpsl_tp_off > 0: _tpsl_tp_off = round(_tpsl_tp_off, 2)
+                else:
+                    _tpsl_sl_off, _tpsl_tp_off = _sltp_level(_ref_px, _sl, _lot, lot, txn, False, unit="points")
+                    if _tpsl_sl_off > 0: _tpsl_sl_off = round(_tpsl_sl_off, 2)
+                    if _tpsl_tp_off > 0: _tpsl_tp_off = round(_tpsl_tp_off, 2)
+                _tpsl_native = bool(_tpsl_sl_off > 0 or _tpsl_tp_off > 0)
+            except Exception:
+                pass
+        else:
+            _ltp_price = 0.0
+            _ltp_source = "none"
+            _limit_px = None
         # ---- PRE-FLIGHT margin check (REAL MONEY, Fyers) ----
         # Available margin 0 hai to order broker tak bhejna hi nahi - warna
         # har signal par ek REJECTED order (aaj 12 orders aise hi gaye).
@@ -2426,17 +2463,19 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         # Fyers bhi - LIMIT-IOC buffered price par order bhejte hain; MARKET
         # sirf price na milne par fail-open fallback hai).
         _limit_px = None
-        try:
-            # Fyers quote API abhi 27s+ lataka hai (diagnose se proof) ->
-            # LIMIT price ka intezaar na karo. 5s cap, warna MARKET
-            # fail-open se order turant broker tak jayega (user rule:
-            # order time par pahunche, thoda slippage se bacha).
-            import asyncio as _adl
-            _limit_px = await _adl.wait_for(
-                _broker_limit_price(symbol, opt, strike, exp_ymd, txn),
-                timeout=5.0)
-        except Exception:
-            _limit_px = None
+        if not fast:
+            try:
+                # Fyers quote API abhi 27s+ lataka hai (diagnose se proof) ->
+                # LIMIT price ka intezaar na karo. 5s cap, warna MARKET
+                # fail-open se order turant broker tak jayega (user rule:
+                # order time par pahunche, thoda slippage se bacha).
+                import asyncio as _adl
+                _limit_px = await _adl.wait_for(
+                    _broker_limit_price(symbol, opt, strike, exp_ymd, txn),
+                    timeout=5.0)
+            except Exception:
+                _limit_px = None
+        # if fast: _limit_px stays None -> pure MARKET order
         if _limit_px:
             preview["limit_price"] = _limit_px
             if preview.get("broker") == "fyers":
