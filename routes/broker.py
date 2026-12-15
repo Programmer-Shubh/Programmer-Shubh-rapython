@@ -2059,6 +2059,62 @@ def _paper_mirror_insert(strategy_id, tm, adj, costs, _dt, lots, lot, symbol,
         return 0, f"paper mirror check fail: {str(e)[:80]}"
 
 
+@router.get("/live-diagnose")
+async def live_diagnose(symbol: str = "NIFTY", strike: float = 25850,
+                        option_type: str = "CE", expiry: str = "2026-12-22"):
+    """READ-ONLY: koi order NAHI bhejta. Live-order chain ke har step ka
+    timing/result dikhata hai - taaki 62s/502 ki asli jagah pakdi ja sake."""
+    import time as _td
+    out = {"symbol": symbol, "steps": {}}
+    t0 = _td.time()
+
+    def _step(name, val):
+        out["steps"][name] = {"sec": round(_td.time() - t0, 1), "value": str(val)[:300]}
+
+    try:
+        out["token_present"] = bool(_get_config("fyers").get("access_token"))
+    except Exception as e:
+        out["token_present"] = f"ERR {e}"
+    _step("config", "done")
+    try:
+        from core.services.symbol_resolver import _fyers_expiries
+        from core.services.broker_fyers import FyersV3
+        cfg = _get_config("fyers") or {}
+        fy = FyersV3(app_id=cfg.get("app_id", ""), secret_key=cfg.get("secret", ""),
+                     redirect_uri=cfg.get("redirect_uri", ""),
+                     access_token=cfg.get("access_token", ""))
+        import asyncio as _ad
+        try:
+            exps = await _ad.wait_for(_fyers_expiries(fy), timeout=8.0)
+            _step("expiries", exps[:6])
+        except Exception as e:
+            _step("expiries", f"FAIL/TIMEOUT {repr(e)[:120]}")
+        from core.services.symbol_resolver import resolve_contract
+        try:
+            res = await _ad.wait_for(
+                resolve_contract("fyers", cfg, symbol, expiry, strike, option_type),
+                timeout=10.0)
+            _step("resolve_contract", json.dumps(res, default=str)[:400])
+        except Exception as e:
+            _step("resolve_contract", f"FAIL/TIMEOUT {repr(e)[:120]}")
+        sym = (res or {}).get("refs", {}).get("symbol", "") if isinstance(res, dict) else ""
+        if sym:
+            try:
+                from core.services.contract_pricer import get_contract_ltps
+                px = await _ad.wait_for(
+                    _ad.to_thread(get_contract_ltps, symbol,
+                                  [(float(strike), str(option_type or "CE").upper())],
+                                  (res or {}).get("expiry_used", "")),
+                    timeout=12.0)
+                _step("quote", json.dumps(px, default=str)[:300])
+            except Exception as e:
+                _step("quote", f"FAIL/TIMEOUT {repr(e)[:120]}")
+    except Exception as e:
+        out["chain_error"] = repr(e)[:200]
+    out["total_sec"] = round(_td.time() - t0, 1)
+    return out
+
+
 @router.post("/place-live")
 async def place_live_order(req: LiveOrderRequest):
     """REAL live order execution (real money). Safety chain:
