@@ -1224,6 +1224,32 @@ def recorded_sync_status():
     return out
 
 
+@router.post("/bse-option-sync")
+def bse_option_sync(start_date: str = "", end_date: str = ""):
+    """BSE bhavcopy se REAL SENSEX/BANKEX option premiums import karo.
+
+    NSE bhavcopy NIFTY/BANKNIFTY/FINNIFTY/MIDCPNIFTY hi deta hai — SENSEX
+    (BSE index) ke option premiums isi endpoint se aate hain. Fyers /data/
+    history expired contracts nahi deta, isliye SENSEX backtests pehle
+    `no_real_option_premium` se 0 trades dete the. Background thread —
+    progress /api/broker/bse-option-sync/status se dekho.
+    """
+    try:
+        from core.services.bse_option_sync import sync_async
+        return sync_async(start_date, end_date)
+    except Exception as e:
+        return {"started": False, "error": str(e)[:200]}
+
+
+@router.get("/bse-option-sync/status")
+def bse_option_sync_status():
+    try:
+        from core.services.bse_option_sync import sync_status
+        return sync_status()
+    except Exception as e:
+        return {"error": str(e)[:200]}
+
+
 @router.post("/nse-option-sync")
 async def nse_option_sync():
     """NSE official F&O bhavcopy se REAL index-option premiums bhavcopy_data

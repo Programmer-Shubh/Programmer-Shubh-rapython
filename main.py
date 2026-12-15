@@ -213,6 +213,22 @@ async def _startup_background():
         _th8.Thread(target=_optsync_loop, daemon=True).start()
     except: pass
     try:
+        # BSE option-premium auto-sync (SENSEX/BANKEX): NSE bhavcopy NIFTY
+        # group hi deta hai. SENSEX backtest ko real premiums chahiye —
+        # BSE official F&O bhavcopy (UDiFF CSV) se last 25 din import karo.
+        # Idempotent (ON CONFLICT DO NOTHING), background, har boot par.
+        def _bseoptsync_loop():
+            try:
+                import time as _t
+                _t.sleep(35)  # NSE seed se pehle nahi
+                from core.services.bse_option_sync import sync_async as _bsa
+                _bsa()
+            except Exception as _e:
+                print("[bse-opt] auto sync error:", _e, flush=True)
+        import threading as _th9
+        _th9.Thread(target=_bseoptsync_loop, daemon=True).start()
+    except: pass
+    try:
         # Live signal worker: ACTIVE strategies evaluated on fresh 15m
         # candles every 60 sec in market hours (ADX/ST/BB live loop).
         # 15-min गैप से intraday entry signal miss होते थे (सिग्नल 10:07 पर
