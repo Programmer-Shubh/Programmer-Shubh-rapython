@@ -2576,7 +2576,10 @@ async def place_live_order(req: LiveOrderRequest):
                 # aakhri attempt touch cross karta hai (market-order jaisa
                 # fill, par LIMIT se price-bound). Plan Step-3 ki taraf se
                 # sahi implementation.
-                for _mult, _cross in ((1.0, False), (2.0, False), (0.0, True)):
+                # 3 ladder attempts x 5s quote cap = 15s -> Render 60s edge
+                # timeout. Ek hi buffered attempt: fill na ho to MARKET
+                # fail-open (neeche) - order time par broker tak jayega.
+                for _mult, _cross in ((1.0, False),):
                     _px_i = await _broker_limit_price(symbol, opt, strike, exp_ymd, txn,
                                                       buffer_mult=_mult, cross=_cross)
                     if not _px_i or float(_px_i) <= 0:
@@ -2624,13 +2627,12 @@ async def place_live_order(req: LiveOrderRequest):
                         break
                     _unfilled_note = f"IOC fill nahi hua @ {_round_tick(_px_i)}"
                 if _filled is not True and _lp0 > 0:
-                    if _filled is False:
-                        return {"error": ("Fyers order safe price par fill NAHI hua "
-                                          f"({_unfilled_note}) - wild-outlier MARKET fill se "
-                                          "bachne ke liye rok diya; position record nahi hua. "
-                                          "Retry (worker next pass) ya dry-run se price dekho."),
-                                "preview": preview, "attempts": _order_attempts}
-                    _lp0 = 0  # fail-open: neeche MARKET
+                    # PERF+USER RULE (15-12): pehle yahan "fill nahi hua,
+                    # position nahi likhenge" return tha -> order broker me
+                    # tha par app me gayab. Ab MARKET fail-open: order (open
+                    # position) turant likho, asli fill tick/order-book se
+                    # baad me update ho jayega.
+                    _lp0 = 0  # fail-open: neeche MARKET order
                 if _fill_px and _filled:
                     preview["fill_price"] = _fill_px
             if _lp0 <= 0:
