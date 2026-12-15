@@ -2101,11 +2101,14 @@ def strategy_backtest(strat_id: int, refresh: int = 0, sl: float = None, tp: flo
             except Exception:
                 pass
         # BT & Save uses THIS synchronous endpoint, not /api/backtest/run-async.
-        # Apply same hard 55s + engine `_worker_dl` so saved-strategy BT&Save
-        # cannot hang beyond 60s or `server busy`. 
+        # 55s tha aur recorded data sync slow hone par hamesha 0-trade partial
+        # result aa jata tha (user: "BT & Save click karne par backtest hi
+        # nahi hota"). 90s safety-net: poorana high 55s tha; ab engine ko
+        # kaam karne ka time milta hai. Client (backtestFromRobot) 60s abort
+        # karta hai - usse bhi 90s match karne ke liye niche UI change hai.
         import concurrent.futures as _cf_bts
         import time as _t_bts
-        _BTS_TIMEOUT = 55
+        _BTS_TIMEOUT = 90
         try:
             _adv_bts = dict(req.advanced or {})
         except Exception:
@@ -2225,13 +2228,19 @@ def _should_overwrite_saved(stored_raw, fresh_res) -> bool:
         _st = int(((_s or {}).get("metrics") or {}).get("total_trades") or 0)
         if _st <= 0:
             return True  # khone ko kuch nahi
-        # Stale engine: tag missing (version-tagging se pehle ka result) ya
-        # current se alag -> stored history known-stale hai, overwrite OK.
-        _s_ev = str((_s or {}).get("engine_version") or "")
-        if _s_ev != str(_ev):
-            return True
         _ft = int(((fresh_res or {}).get("metrics") or {}).get("total_trades") or 0)
-        return _ft > 0
+        # CORE GUARD (user complaint 15-12): 0-trade fresh run kisi bhi
+        # non-zero saved BT (win/loss trades wala) ko KABHI nahi mitata —
+        # chahe engine_version alag ho ya tag missing. Recorded option data
+        # sync blocked (Fyers 429) ke dauran har fresh run 0 trades deta hai;
+        # purane version-tagging se pehle ke asli 8/188-trade results is
+        # wajah se "0 trades • koi trade nahi mila" ho gaye the. Real data
+        # aa jane par fresh run me trades>0 honge — tab overwrite hoga.
+        if _ft <= 0:
+            return False
+        # Fresh run me asli trades hain -> saved result update karo (engine
+        # version chahe kuch bhi ho; naya result current engine ka hai).
+        return True
     except Exception:
         return True
 

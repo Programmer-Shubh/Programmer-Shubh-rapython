@@ -2855,7 +2855,7 @@ let _lastOpenTrdHTML = null;
             }
             // 45s cap: latke to form-flow (async+progress wala) pakdega.
             // Bina cap ke hang = hamesha-spinner (wahi shikayat).
-            const _sctl=new AbortController(); const _stmo=setTimeout(()=>_sctl.abort(),45000);
+            const _sctl=new AbortController(); const _stmo=setTimeout(()=>_sctl.abort(),100000);
             let r=null;
             try{ r=await P('/api/strategies/'+id+'/backtest'+(force?'?refresh=1':''),{method:'POST',signal:_sctl.signal}); }
             catch(_te){ r={error:'timeout'}; }
@@ -2918,7 +2918,10 @@ let _lastOpenTrdHTML = null;
     function _dsPill(label){return label&&label!=='—'?`<span class="badge bg-info ms-1" title="Backtest data source — asli recorded option data">${label}</span>`:'';}
     function savedBtHtml(s,compact){
         const bt=s&&s.bt;
-        if(!bt||bt.trades==null)return '<small class="text-muted">BT abhi save nahi hua — <span class="fw-bold">BT &amp; Save</span> dabao (ya auto-backtest chal raha hai)</small>';
+        // 0-trade BT ko "saved" mat dikhao (user rule 15-12: "0-trade BT na
+        // dikhe"). 0 trades = data coverage nahi / BT abhi poori nahi hui —
+        // 'BT abhi save nahi hua' dikhao, taaki user BT&Save dobara chala sake.
+        if(!bt||bt.trades==null||Number(bt.trades)<=0)return '<small class="text-muted">BT abhi save nahi hua — <span class="fw-bold">BT &amp; Save</span> dabao (ya auto-backtest chal raha hai)</small>';
         const pf=bt.profit_factor_infinite?'∞':(bt.profit_factor!=null?Number(bt.profit_factor).toFixed(2):'—');
         // 0-trade BT par "Win 0% • PF 0.00" jhoota broken lagta hai - koi trade hi
         // nahi hua to win-rate/PF ka matlab nahi; saaf reason dikhao.
@@ -3751,14 +3754,21 @@ let _lastOpenTrdHTML = null;
             if(seq!==window._posRunSeq)return; // config beech me badal gaya
             posShowProgress(100,'Complete ✓');
             if(res.error){renderPosError(res);return;}
-            renderPosResults(res);
-            // Purana "Backtest Detail"/saved-result block clear karo - warna
-            // naya builder result aur purana saved result ek ke neeche ek
-            // dikhte hain (do backtest results ka bhram).
+            // USER RULE (15-12): compact trade table (Fill/Points, Structure
+            // Risk...) KABHI mat dikhao. Har backtest result FULL "Backtest
+            // Results" view me dikhe - jaise "Full Results" button dikhata
+            // hai (Run ID, Diagnostics, Coverage, metrics, detailed Trade List).
+            window._posBT=res;
             try{
-                const _bm=document.getElementById('bt-metrics'); if(_bm)_bm.innerHTML='';
-                const _br=document.getElementById('bt-results'); if(_br)_br.classList.add('hidden');
-            }catch(e){}
+                const _pc=document.getElementById('pos-results-card'); if(_pc)_pc.style.display='none';
+                document.getElementById('bt-results').classList.remove('hidden');
+                window._directBT=res;
+                await runBacktest({direct:res});
+                try{document.getElementById('bt-results').scrollIntoView({behavior:'smooth'});}catch(e){}
+            }catch(e){
+                // Full renderer fail ho to fallback: at least compact table
+                try{renderPosResults(res);}catch(_){}
+            }
         }catch(err){renderPosError(null,err&&err.message?err.message:String(err));}
         finally{
             if(ticker){clearInterval(ticker);ticker=null;}
@@ -4384,7 +4394,7 @@ if(document.getElementById('r-ind-market_regime')?.checked) indicators.push({id:
                         }
                     }catch(_sve2){}
                 }
-                const _sctl=new AbortController(); const _stmo=setTimeout(()=>_sctl.abort(),60000);
+                const _sctl=new AbortController(); const _stmo=setTimeout(()=>_sctl.abort(),100000);
                 // Use the user's CURRENT r-sl/r-tp selection (not just saved) so
                 // SL/TP changes reflect in the backtest result. Populate from saved
                 // strategy only if the input is empty (preserve user edits).
