@@ -874,36 +874,44 @@ def get_history():
             if not isinstance(_res, dict):
                 continue
             _ds = _summ.get("data_source_badge") or data_source_badge(_res)
-            for _i, _t in enumerate((_res.get("trade_list") or [])):
-                if not isinstance(_t, dict):
-                    continue
-                _pos = str(_t.get("position") or _t.get("signal_side") or "").upper()
-                _pnl = float(_t.get("pnl") or _t.get("net_pnl") or 0)
-                _bt_trades.append({
-                    "id": -(1000000 + _sid * 10000 + _i),  # negative id = BT row (never deletable as a paper order)
-                    "is_bt": True,
-                    "date": _t.get("entry_date") or "",
-                    "entry_date": _t.get("entry_date") or "",
-                    "entry_time": _t.get("entry_time") or "",
-                    "exit_date": _t.get("exit_date") or "",
-                    "exit_time": _t.get("exit_time") or "",
-                    "symbol": _t.get("symbol") or _s.get("symbol") or "",
-                    "option_type": _t.get("option_type") or "",
-                    "transaction_type": "BUY" if "BUY" in _pos else ("SELL" if "SELL" in _pos else ""),
-                    "strike": _t.get("strike") or "",
-                    "expiry_date": _t.get("expiry") or "",
-                    "entry": float(_t.get("entry_price") or 0),
-                    "exit": float(_t.get("exit_price") or 0),
-                    "pnl": round(_pnl, 2),
-                    "pnl_formatted": format_currency(_pnl),
-                    "exit_status": _t.get("exit_reason") or _t.get("reason") or "",
-                    "trade_mode": "bt",
-                    "strategy_id": _sid,
-                    "strategy_name": _s.get("name") or "",
-                    "bt_badge": "BT",
-                    "data_source_badge": _ds,
-                    "bt_summary": _summ.get("trades") is not None and bt_pill_text(_summ) or "",
-                })
+            # USER RULE (15-12): BT trades Trade History me KABHI na dikhe.
+            # Sirf real executed (paper/live) trades dikhte hain. Saved BT ka
+            # summary pill/card alag jagah dikhta hai - yahin BT rows nikal
+            # diye the jis se "BT rows 8" history me aa jate the (user:
+            # "Trade History me BT trade na dikhe kabhi bhi").
+            # NOTE: _bt_by_strategy (pill summary) zinda rakha hai - sirf
+            # synthetic negative-id rows banane band kiye.
+            if False:  # BT rows disabled permanently
+                for _i, _t in enumerate((_res.get("trade_list") or [])):
+                    if not isinstance(_t, dict):
+                        continue
+                    _pos = str(_t.get("position") or _t.get("signal_side") or "").upper()
+                    _pnl = float(_t.get("pnl") or _t.get("net_pnl") or 0)
+                    _bt_trades.append({
+                        "id": -(1000000 + _sid * 10000 + _i),
+                        "is_bt": True,
+                        "date": _t.get("entry_date") or "",
+                        "entry_date": _t.get("entry_date") or "",
+                        "entry_time": _t.get("entry_time") or "",
+                        "exit_date": _t.get("exit_date") or "",
+                        "exit_time": _t.get("exit_time") or "",
+                        "symbol": _t.get("symbol") or _s.get("symbol") or "",
+                        "option_type": _t.get("option_type") or "",
+                        "transaction_type": "BUY" if "BUY" in _pos else ("SELL" if "SELL" in _pos else ""),
+                        "strike": _t.get("strike") or "",
+                        "expiry_date": _t.get("expiry") or "",
+                        "entry": float(_t.get("entry_price") or 0),
+                        "exit": float(_t.get("exit_price") or 0),
+                        "pnl": round(_pnl, 2),
+                        "pnl_formatted": format_currency(_pnl),
+                        "exit_status": _t.get("exit_reason") or _t.get("reason") or "",
+                        "trade_mode": "bt",
+                        "strategy_id": _sid,
+                        "strategy_name": _s.get("name") or "",
+                        "bt_badge": "BT",
+                        "data_source_badge": _ds,
+                        "bt_summary": _summ.get("trades") is not None and bt_pill_text(_summ) or "",
+                    })
     except Exception:
         pass
     return {
