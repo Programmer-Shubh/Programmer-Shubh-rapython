@@ -660,6 +660,39 @@ def _bt_backfill_unclear(strategy_id) -> None:
         pass
 
 
+def _clamp_backtest_dates(start_ymd: str, end_ymd: str):
+    """Backtest range ko kabhi FUTURE tak na jane do (user rule 15-12:
+    'kisi bhi saved strategy me end_date ki samasya na dikhe').
+
+    Strategy ka end_date validity/expiry ke liye future ho sakta hai — par
+    backtest ko us future range par chalane se 'data coverage warning',
+    missing din aur 0-trade results aate hain (aaj 4 strategies ka end_date
+    22/24/29 Dec tha jabki aaj 15 Dec aur data 14 Dec tak hai).
+
+    Rule: end = min(end, yesterday). start = min(start, end); agar start>=end
+    ya khali ho to start = end-20 din (default range)."""
+    from datetime import datetime as _dtc, timedelta as _tdc, timezone as _tzc
+    _ist = _tzc(_tdc(hours=5, minutes=30))
+    _yesterday = (_dtc.now(_ist).date() - _tdc(days=1)).strftime("%Y-%m-%d")
+    try:
+        end = str(end_ymd or "")[:10]
+        if not end or end > _yesterday:
+            end = _yesterday
+    except Exception:
+        end = _yesterday
+    try:
+        start = str(start_ymd or "")[:10]
+    except Exception:
+        start = ""
+    if not start or start >= end:
+        try:
+            _ed = _dtc.strptime(end, "%Y-%m-%d").date()
+            start = (_ed - _tdc(days=20)).strftime("%Y-%m-%d")
+        except Exception:
+            start = end
+    return start, end
+
+
 # ---------------------------------------------------------------------------
 # Saved BT backfill: save ke waqt option data abhi download ho raha ho
 # (`_run_backtest_core` data_pending) ya engine error de to koi result save
@@ -685,10 +718,12 @@ def _bt_request_from_row(row):
             return default
 
     symbol = row.get("symbol") or "NIFTY"
+    _bs, _be = _clamp_backtest_dates(row.get("start_date") or "",
+                                    row.get("end_date") or "")
     return BacktestRequest(
         symbol=symbol, symbols=[symbol],
-        start_date=row.get("start_date") or "",
-        end_date=row.get("end_date") or "",
+        start_date=_bs,
+        end_date=_be,
         timeframe=row.get("timeframe") or "",
         indicators=_j("indicators", []),
         entry_conditions=_j("entry_conditions", []),
@@ -1175,8 +1210,11 @@ def save_strategy(req: StrategyRequest):
     # hota - delete tak card par dikhega (kisi bhi computer par, DB me hai).
     # Backtest Detail nayi config par khud fresh run karke overwrite kar dega.
     try:
+        # Clamped dates se hash - backtest endpoint se match, future validity
+        # end_date badalne par bhi "config changed" jhootha na dikhe.
+        _hs, _he = _clamp_backtest_dates(req.start_date, req.end_date)
         _new_hash = _canonical_config_hash(
-            req.symbol, req.start_date, req.end_date, req.timeframe,
+            req.symbol, _hs, _he, req.timeframe,
             req.indicators, req.entry_conditions, req.exit_conditions,
             req.legs, req.advanced_options, req.risk_management)
     except Exception:
@@ -2042,16 +2080,9 @@ def strategy_backtest(strat_id: int, refresh: int = 0, sl: float = None, tp: flo
         # 60-day fallback tha - UI ke 20-din default se alag (confusing).
         _sd = (row.get("start_date") or "")[:10]
         _ed = (row.get("end_date") or "")[:10]
-        if not _sd or not _ed:
-            try:
-                from datetime import datetime as _dti, timedelta as _tdi, timezone as _tzi
-                _ist = _tzi(_tdi(hours=5, minutes=30))
-                _yesterday = _dti.now(_ist).date() - _tdi(days=1)
-                _ed = _ed or _yesterday.strftime("%Y-%m-%d")
-                _sd = _sd or (_yesterday - _tdi(days=20)).strftime("%Y-%m-%d")
-            except Exception:
-                _sd = _sd or "2026-08-01"
-                _ed = _ed or "2026-08-20"
+        # FUTURE end_date (strategy validity) ko backtest range me kabhi
+        # mat jane do - yesterday tak hi clamp (user rule 15-12).
+        _sd, _ed = _clamp_backtest_dates(_sd, _ed)
         req = BacktestRequest(
             symbol=(row.get("symbol") or "NIFTY"),
             symbols=[],
@@ -2064,10 +2095,11 @@ def strategy_backtest(strat_id: int, refresh: int = 0, sl: float = None, tp: flo
             advanced=advanced or {},
             risk=risk or {},
         )
-        # Config hash (RAW dates - stable: repeat click par wahi saved result,
-        # roz naya run na ho. Save-time hash bhi raw dates par hai).
+        # Config hash CLAMPED dates par (save-time hash bhi ab wahi use karta
+        # hai) - taaki future validity end_date badalne par bhi same saved
+        # result mile aur "config changed" jhootha na dikhe.
         _cfg_hash = _canonical_config_hash(
-            row.get("symbol"), row.get("start_date"), row.get("end_date"),
+            row.get("symbol"), _sd, _ed,
             row.get("timeframe"), indicators, entry_conditions,
             exit_conditions, legs, advanced, risk)
         _sltp_override = (sl is not None and float(sl) > 0) or (tp is not None and float(tp) > 0)
