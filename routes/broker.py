@@ -2367,35 +2367,33 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         _tt = str(req.trade_type or "intraday").lower()
         # ---- FAST MODE: use local model_premium (0.1s) instead of 27s+ Fyers quote ----
         if fast:
-            from utils.helpers import model_premium, get_lot_size, get_strike_step
-            _lot = max(1, int(req.quantity or 1))
-            _step = get_strike_step(symbol)
-            _strike = float(req.strike or 0)
-            _al = _strike if _strike > 0 else 768.0
-            _ref_px = model_premium(_al, _al, 0.3, opt, symbol)
-            _ltp_price = float(_ref_px or 0)
+            from utils.helpers import model_premium
+            _ref_px = float(model_premium(strike, strike, 0.3, opt, symbol) or 0)
+            _ltp_price = _ref_px
             _ltp_source = "model-premium"
             _limit_px = None  # skip LIMIT-IOC in fast mode -> pure MARKET
+            # SL/TP offsets from model premium (mirror non-fast pattern exactly)
             _tpsl_sl = 0.0
             _tpsl_tp = 0.0
             _tpsl_sl_off = 0.0
             _tpsl_tp_off = 0.0
             _tpsl_native = False
-            # Compute SL/TP offsets from model premium (points from entry)
             try:
                 from utils.helpers import sltp_premium_level as _sltp_level
-                _buy = str(req.transaction_type or "BUY").upper() != "SELL"
-                _sl = float(req.stop_loss or 0)
-                _tp = float(req.take_profit or 0)
-                if _buy:
-                    _tpsl_sl_off, _tpsl_tp_off = _sltp_level(_ref_px, _sl, _lot, lot, txn, True, unit="points")
-                    if _tpsl_sl_off > 0: _tpsl_sl_off = round(_tpsl_sl_off, 2)
-                    if _tpsl_tp_off > 0: _tpsl_tp_off = round(_tpsl_tp_off, 2)
-                else:
-                    _tpsl_sl_off, _tpsl_tp_off = _sltp_level(_ref_px, _sl, _lot, lot, txn, False, unit="points")
-                    if _tpsl_sl_off > 0: _tpsl_sl_off = round(_tpsl_sl_off, 2)
-                    if _tpsl_tp_off > 0: _tpsl_tp_off = round(_tpsl_tp_off, 2)
-                _tpsl_native = bool(_tpsl_sl_off > 0 or _tpsl_tp_off > 0)
+                if _ref_px > 0:
+                    _tpsl_sl = float(_sltp_level(
+                        _ref_px, float(req.stop_loss or 0), lots, lot, txn, True,
+                        unit=req.sl_unit or "pt") or 0)
+                    _tpsl_tp = float(_sltp_level(
+                        _ref_px, float(req.take_profit or 0), lots, lot, txn, False,
+                        unit=req.tp_unit or "pt") or 0)
+                    if txn == "BUY" and _tpsl_sl >= _ref_px: _tpsl_sl = 0.0
+                    if txn == "BUY" and _tpsl_tp <= _ref_px: _tpsl_tp = 0.0
+                    if txn == "SELL" and _tpsl_sl <= _ref_px: _tpsl_sl = 0.0
+                    if txn == "SELL" and _tpsl_tp >= _ref_px: _tpsl_tp = 0.0
+                    _tpsl_sl_off, _tpsl_tp_off = _tpsl_offsets(
+                        _ref_px, _tpsl_sl, _tpsl_tp, txn)
+                    _tpsl_native = bool(_tpsl_sl_off > 0 or _tpsl_tp_off > 0)
             except Exception:
                 pass
         else:
