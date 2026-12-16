@@ -275,15 +275,16 @@ def get_portfolio_fast():
     positions = trade_model.get_open_positions_cached()
     total_pnl = sum(p["unrealized_pnl"] for p in positions)
     try:
-        _srows = trade_model.db.fetch_all(
-            "SELECT id, name, status, live_enabled FROM strategies") or []
+        _srows = trade_model.db.fetch_all("SELECT id, name, status FROM strategies") or []
         _smap = {int(r.get("id") or 0): str(r.get("name") or "") for r in _srows}
         # Strategy paper/live ON state for Open Positions Mode badges:
-        # paper ON = status active; live ON = live_enabled.
+        # paper ON = status active; live ON = settings key (NOT a strategies
+        # column) - _strat_live_enabled handles that correctly.
+        from routes.strategies import _strat_live_enabled as _sle_dash
         _smode = {
             int(r.get("id") or 0): {
                 "paper_on": str(r.get("status") or "").lower() == "active",
-                "live_on": bool(r.get("live_enabled")),
+                "live_on": bool(_sle_dash(trade_model.db, int(r.get("id") or 0))),
             }
             for r in _srows
         }
@@ -378,13 +379,13 @@ def get_portfolio():
                    "strike": _p["trade"].get("strike_price")}, _sc)
     # Strategy name (Recent Trades jaisa hi - har open position ke samne naam)
     try:
-        _srows = trade_model.db.fetch_all(
-            "SELECT id, name, status, live_enabled FROM strategies") or []
+        _srows = trade_model.db.fetch_all("SELECT id, name, status FROM strategies") or []
         _smap = {int(r.get("id") or 0): str(r.get("name") or "") for r in _srows}
+        from routes.strategies import _strat_live_enabled as _sle_dash2
         _smode = {
             int(r.get("id") or 0): {
                 "paper_on": str(r.get("status") or "").lower() == "active",
-                "live_on": bool(r.get("live_enabled")),
+                "live_on": bool(_sle_dash2(trade_model.db, int(r.get("id") or 0))),
             }
             for r in _srows
         }
