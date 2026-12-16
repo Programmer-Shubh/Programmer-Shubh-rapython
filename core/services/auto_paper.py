@@ -1518,7 +1518,10 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                         stop_loss=sl, take_profit=tp, sl_unit=sl_u, tp_unit=tp_u,
                         trade_type="intraday",
                         strategy_id=int(sid or 0), dry_run=False)
-                    _lres = _aio.run(place_live_order(_lreq))
+                    # fast=1: strategy live orders bhi 27s+ Fyers quote chain
+                    # skip karte hain (Render 60s edge timeout / 502 se bachao).
+                    # Manual dashboard order ki tarah hi straight MARKET.
+                    _lres = _aio.run(place_live_order(_lreq, fast=1))
                     if isinstance(_lres, dict) and _lres.get("success"):
                         placed.append({
                             "strategy": s.get("name"), "mode": "live",
@@ -2058,10 +2061,25 @@ def dry_run_status():
         # DB round-trips -> endpoint 16s le raha tha, Render 429/502). Ab 2
         # queries poore set ke liye; fail ho to purana per-strategy path.
         _open_by_sid, _today_by_sid, _batch_ok = {}, {}, False
+        _live_on_sids = set()
+        try:
+            from routes.strategies import _strat_live_enabled as _sle_d
+            from routes.broker import _real_token as _rt_d, BROKER_ORDER as _BO_d
+            _any_real = any(_rt_d(_b) for _b in _BO_d)
+            for _s0 in rows:
+                if _any_real and _sle_d(db, _s0.get("id")):
+                    _live_on_sids.add(int(_s0.get("id") or 0))
+        except Exception:
+            pass
         try:
             for r in db.fetch_all(
-                    "SELECT strategy_id, id FROM paper_trades WHERE status='open'"):
-                _open_by_sid.setdefault(int(r.get("strategy_id") or 0), r.get("id"))
+                    "SELECT strategy_id, id, trade_mode FROM paper_trades WHERE status='open'"):
+                _sid0 = int(r.get("strategy_id") or 0)
+                # BOTH ON: open PAPER position live entry ko block nahi karta —
+                # display me bhi 'wait' na dikhao agar strategy LIVE ON hai.
+                if _sid0 in _live_on_sids and str((r.get("trade_mode") or "")).lower() != "live":
+                    continue
+                _open_by_sid.setdefault(_sid0, r.get("id"))
             for r in db.fetch_all(
                     "SELECT strategy_id, COUNT(*) AS c FROM paper_trades "
                     "WHERE entry_date=? GROUP BY strategy_id", [today]):
@@ -2102,8 +2120,16 @@ def dry_run_status():
                             continue
                         _done_today = int(_today_by_sid.get(int(sid or 0)) or 0)
                     else:
-                        has_open = db.fetch_one(
-                            "SELECT id FROM paper_trades WHERE strategy_id=? AND status='open' LIMIT 1", [sid])
+                        # BOTH ON: sirf open LIVE position block karta hai;
+                        # khuli PAPER position live entry ko rok nahi.
+                        has_open = None
+                        for _orow in (db.fetch_all(
+                                "SELECT id, trade_mode FROM paper_trades "
+                                "WHERE strategy_id=? AND status='open'", [sid]) or []):
+                            if int(sid) in _live_on_sids and str((_orow.get("trade_mode") or "")).lower() != "live":
+                                continue
+                            has_open = _orow
+                            break
                         if has_open:
                             out.append({"id": sid, "name": s.get("name"), "decision": "wait",
                                         "reason": f"open position #{has_open['id']} running"})
