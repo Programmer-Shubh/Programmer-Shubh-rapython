@@ -275,10 +275,21 @@ def get_portfolio_fast():
     positions = trade_model.get_open_positions_cached()
     total_pnl = sum(p["unrealized_pnl"] for p in positions)
     try:
-        _srows = trade_model.db.fetch_all("SELECT id, name FROM strategies") or []
+        _srows = trade_model.db.fetch_all(
+            "SELECT id, name, status, live_enabled FROM strategies") or []
         _smap = {int(r.get("id") or 0): str(r.get("name") or "") for r in _srows}
+        # Strategy paper/live ON state for Open Positions Mode badges:
+        # paper ON = status active; live ON = live_enabled.
+        _smode = {
+            int(r.get("id") or 0): {
+                "paper_on": str(r.get("status") or "").lower() == "active",
+                "live_on": bool(r.get("live_enabled")),
+            }
+            for r in _srows
+        }
     except Exception:
         _smap = {}
+        _smode = {}
     try:
         from core.services.live_market_data import _live_cache_get as _cached_spot
         _spot_map = {}
@@ -320,6 +331,9 @@ def get_portfolio_fast():
                 "expiry_date": t["trade"].get("expiry_date", ""),
                 "strategy_id": t["trade"].get("strategy_id", 0) or 0,
                 "strategy_name": _smap.get(int(t["trade"].get("strategy_id") or 0), "") or (f"Strategy #{int(t['trade'].get('strategy_id') or 0)}" if int(t["trade"].get("strategy_id") or 0) else ""),
+                # strategy ke paper/live toggle state (Open Positions Mode badges)
+                "strategy_paper_on": _smode.get(int(t["trade"].get("strategy_id") or 0), {}).get("paper_on", False),
+                "strategy_live_on": _smode.get(int(t["trade"].get("strategy_id") or 0), {}).get("live_on", False),
                 "spot": None,
                 "otm_pct": None,
             }
@@ -364,10 +378,19 @@ def get_portfolio():
                    "strike": _p["trade"].get("strike_price")}, _sc)
     # Strategy name (Recent Trades jaisa hi - har open position ke samne naam)
     try:
-        _srows = trade_model.db.fetch_all("SELECT id, name FROM strategies") or []
+        _srows = trade_model.db.fetch_all(
+            "SELECT id, name, status, live_enabled FROM strategies") or []
         _smap = {int(r.get("id") or 0): str(r.get("name") or "") for r in _srows}
+        _smode = {
+            int(r.get("id") or 0): {
+                "paper_on": str(r.get("status") or "").lower() == "active",
+                "live_on": bool(r.get("live_enabled")),
+            }
+            for r in _srows
+        }
     except Exception:
         _smap = {}
+        _smode = {}
     return {
         "open_count": len(positions),
         "total_pnl": round(total_pnl, 2),
@@ -398,6 +421,8 @@ def get_portfolio():
                 "expiry_date": t["trade"].get("expiry_date", ""),
                 "strategy_id": t["trade"].get("strategy_id", 0) or 0,
                 "strategy_name": _smap.get(int(t["trade"].get("strategy_id") or 0), "") or (f"Strategy #{int(t['trade'].get('strategy_id') or 0)}" if int(t["trade"].get("strategy_id") or 0) else ""),
+                "strategy_paper_on": _smode.get(int(t["trade"].get("strategy_id") or 0), {}).get("paper_on", False),
+                "strategy_live_on": _smode.get(int(t["trade"].get("strategy_id") or 0), {}).get("live_on", False),
                 "spot": _sc.get(str(t["trade"]["symbol"]).upper()),
                 **{"otm_pct": _otm_calc({"symbol": t["trade"].get("symbol"), "strike": t["trade"].get("strike_price")}, _sc)[1]},
             }

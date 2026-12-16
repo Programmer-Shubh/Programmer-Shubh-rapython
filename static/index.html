@@ -1423,6 +1423,21 @@
             }
         }
     }
+    // Open Positions Mode column: strategy ke paper/live toggle state dikhata hai.
+    // Dono ON -> dono green; ek ON -> ek green; dono OFF -> red OFF.
+    // Strategy na ho (manual trade) -> trade_mode ke hisaab se green badge.
+    function _posModeBadges(t){
+        const pOn=!!t.strategy_paper_on, lOn=!!t.strategy_live_on;
+        const hasStrat=!!(t.strategy_id||0);
+        if(hasStrat){
+            if(pOn&&lOn) return '<span class="badge bg-success" title="Paper ON">PAPER</span> <span class="badge bg-success" title="Live ON">LIVE</span>';
+            if(pOn) return '<span class="badge bg-success" title="Sirf Paper ON">PAPER</span>';
+            if(lOn) return '<span class="badge bg-success" title="Sirf Live ON">LIVE</span>';
+            return '<span class="badge bg-danger" title="Paper + Live dono OFF">OFF</span>';
+        }
+        const isLive=(t.trade_mode==='live')||!!(t.broker_order_id&&String(t.broker_order_id).trim());
+        return B(isLive?'LIVE':'PAPER', 'buy');
+    }
     function _renderPosTbl(p){
         try{
             const _all=(p.positions||[]);
@@ -1453,7 +1468,7 @@
                     const lot = Number(t.lot_size)||0;
                     const pnl = Number(t.pnl)||0;
                     const sideBadge = B(t.transaction_type+' '+t.option_type, t.transaction_type==='BUY'?'buy':'sell');
-                    h+=`<tr><td>${t.id}</td><td>${t.entry_date||'-'}</td><td class="text-muted small">${t.entry_time||''}</td><td class="small" style="min-width:220px;max-width:280px;word-break:break-word;white-space:normal" title="${_strat}">${_strat}</td><td>${t.symbol}</td><td>${sideBadge}</td><td>${strike}</td><td>${t.expiry_date||'-'}</td><td>${qty}</td><td>${lot}</td><td>₹${ep.toFixed(2)}</td><td class="${_flash}">₹${curPrice.toFixed(2)}</td><td class="${C(pnl)}">${F(pnl)}</td><td>${t.sl_unit==='pct'?t.sl+'%':(t.sl_unit==='pt'?t.sl+' pts':'₹'+(t.sl||1500))}</td><td>${t.tp_unit==='pct'?t.tp+'%':(t.tp_unit==='pt'?t.tp+' pts':'₹'+(t.tp||3000))}</td><td>${B(isLive?'LIVE':'PAPER',isLive?'sell':'buy')}</td><td style="white-space:nowrap"><button class="btn btn-sm btn-info" onclick="openTradeTV('${t.symbol}',{txn:'${t.transaction_type||''}',opt:'${t.option_type||''}',strike:'${t.strike||0}',expiry:'${t.expiry_date||''}',entry:'${t.entry_price||0}',date:'${t.entry_date||''}'})">Chart</button> <button class="btn btn-sm btn-outline-secondary" onclick="editTradeSLTP(${t.id},${t.sl||1500},${t.tp||3000})">SL/TP</button> <button class="btn btn-sm btn-outline-primary" onclick="setTradeMode(${t.id},'paper')">Paper</button> <button class="btn btn-sm btn-outline-danger" onclick="setTradeMode(${t.id},'live')">Live</button> <button class="btn btn-sm btn-danger" onclick="deleteTrade(${t.id})">Delete</button> <button class="btn btn-sm btn-warning" onclick="closeTrade(${t.id},${curPrice})">Exit</button></td></tr>`;
+                    h+=`<tr><td>${t.id}</td><td>${t.entry_date||'-'}</td><td class="text-muted small">${t.entry_time||''}</td><td class="small" style="min-width:220px;max-width:280px;word-break:break-word;white-space:normal" title="${_strat}">${_strat}</td><td>${t.symbol}</td><td>${sideBadge}</td><td>${strike}</td><td>${t.expiry_date||'-'}</td><td>${qty}</td><td>${lot}</td><td>₹${ep.toFixed(2)}</td><td class="${_flash}">₹${curPrice.toFixed(2)}</td><td class="${C(pnl)}">${F(pnl)}</td><td>${t.sl_unit==='pct'?t.sl+'%':(t.sl_unit==='pt'?t.sl+' pts':'₹'+(t.sl||1500))}</td><td>${t.tp_unit==='pct'?t.tp+'%':(t.tp_unit==='pt'?t.tp+' pts':'₹'+(t.tp||3000))}</td><td>${_posModeBadges(t)}</td><td style="white-space:nowrap"><button class="btn btn-sm btn-info" onclick="openTradeTV('${t.symbol}',{txn:'${t.transaction_type||''}',opt:'${t.option_type||''}',strike:'${t.strike||0}',expiry:'${t.expiry_date||''}',entry:'${t.entry_price||0}',date:'${t.entry_date||''}'})">Chart</button> <button class="btn btn-sm btn-outline-secondary" onclick="editTradeSLTP(${t.id},${t.sl||1500},${t.tp||3000})">SL/TP</button> <button class="btn btn-sm btn-outline-primary" onclick="setTradeMode(${t.id},'paper')">Paper</button> <button class="btn btn-sm btn-outline-danger" onclick="setTradeMode(${t.id},'live')">Live</button> <button class="btn btn-sm btn-danger" onclick="deleteTrade(${t.id})">Delete</button> <button class="btn btn-sm btn-warning" onclick="closeTrade(${t.id},${curPrice})">Exit</button></td></tr>`;
                 });
                 h+='</table>' + '<div class="small text-muted mt-1">Live ' + new Date().toLocaleTimeString('en-IN') + ' auto-refresh 1.5s</div>';document.getElementById('dash-pos').innerHTML=h;_lastDashPosHTML=h;
             }else{
