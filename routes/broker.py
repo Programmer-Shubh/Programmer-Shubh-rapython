@@ -2671,7 +2671,13 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                         return {"error": f"Fyers order request timeout (20s) - broker/WAF slow, retry after some time",
                                 "preview": preview}
                     if not res.get("success"):
-                        return {"error": f"Fyers rejected order: {res.get('error') or res.get('data')}",
+                        _rerr = str(res.get("error") or res.get("data") or "")
+                        if _is_margin_rejection(_rerr):
+                            _merr = _note_margin_rejection(req.strategy_id, _rerr)
+                            return {"error": _merr, "preview": preview,
+                                    "broker_response": res.get("data", {}),
+                                    "margin_shortfall": True}
+                        return {"error": f"Fyers rejected order: {_rerr}",
                                 "preview": preview, "broker_response": res.get("data", {})}
                     order_id = str((res.get("data") or {}).get("order_id", ""))
                     _tpsl_native = bool((_tpsl_sl_off > 0 or _tpsl_tp_off > 0) and order_id)
@@ -2724,7 +2730,13 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                     return {"error": f"Fyers order request timeout (20s) - broker/WAF slow, retry after some time",
                             "preview": preview}
                 if not res.get("success"):
-                    return {"error": f"Fyers rejected order: {res.get('error') or res.get('data')}",
+                    _rerr = str(res.get("error") or res.get("data") or "")
+                    if _is_margin_rejection(_rerr):
+                        _merr = _note_margin_rejection(req.strategy_id, _rerr)
+                        return {"error": _merr, "preview": preview,
+                                "broker_response": res.get("data", {}),
+                                "margin_shortfall": True}
+                    return {"error": f"Fyers rejected order: {_rerr}",
                             "preview": preview, "broker_response": res.get("data", {})}
                 order_id = str((res.get("data") or {}).get("order_id", ""))
                 broker_ref = preview["symbol"]
