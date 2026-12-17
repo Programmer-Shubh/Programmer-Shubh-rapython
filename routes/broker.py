@@ -1919,25 +1919,11 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
         ltp, src = 0.0, ""
     if ltp <= 0 or src not in ("broker-quote", "nse-chain", "cache"):
         return None
-    if cross:
-        try:
-            from core.services.contract_pricer import top_of_book
-            _tb = top_of_book(symbol, strike, opt, exp_ymd)
-        except Exception:
-            _tb = {}
-        if str(txn or "BUY").upper() == "SELL":
-            _bid = float(_tb.get("bid") or 0)
-            if _bid > 0:
-                return max(0.05, _round_tick(_bid))
-        else:
-            _ask = float(_tb.get("ask") or 0)
-            if _ask > 0:
-                return max(0.05, _round_tick(_ask))
-        # depth nahi mili (rate-limit) -> buffered price par girna
-    _buf = min(max(0.05 * 3, ltp * 0.005), 2.0) * max(1.0, float(buffer_mult or 1.0))
-    if str(txn or "BUY").upper() == "SELL":
-        return max(0.05, _round_tick(ltp - _buf))
-    return max(0.05, _round_tick(ltp + _buf))
+    # USER RULE (18-12): live LIMIT order price = EXACT contract LTP - koi
+    # buffer nahi, koi cross nahi. Paper trade bhi isi LTP par entry karti
+    # hai (contract_pricer.get_contract_ltps) - isliye dono jagah same price.
+    # Pehle LTP + 0.5% buffer (cap 2) tha -> limit LTP se upar dikhta tha.
+    return max(0.05, _round_tick(ltp))
 
 
 def _angel_direct_ltp(symbol: str, strike: float, opt: str, expiry_ymd: str) -> float:

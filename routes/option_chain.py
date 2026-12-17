@@ -877,20 +877,15 @@ def place_trade(req: TradeRequest):
                 return {"error": _merr}
         except Exception:
             pass
-        # Shared slippage model: paper entry = LTP + slippage, exactly like the
-        # LIVE path (contract_pricer.entry_price) - so paper and live of the
-        # same contract land on the same price.
-        from utils.helpers import strategy_slippage_pct as _slip_pct
-        adj_premium = TransactionCosts.apply_fill_slippage(
-            premium, req.transaction_type, is_live=True,
-            slippage_pct=_slip_pct(req.strategy_id))
-        # TICK SIZE 0.05 (rulebook): paper entry fill bhi tick par snap
-        # (backtest entry ke saath exactly match).
+        # USER RULE (18-12): paper entry = EXACT LTP (koi slippage nahi).
+        # Live LIMIT bhi ab exact LTP par bheja jata hai (_broker_limit_price)
+        # - isliye paper aur live dono jagah EK HI price (LTP). Pehle paper
+        # entry = LTP + 0.5% slippage tha jo LTP se upar dikhta tha.
         try:
             from core.services.strategy_rulebook import round_tick as _rtick_p
-            adj_premium = _rtick_p(adj_premium)
+            adj_premium = _rtick_p(premium)   # exact LTP, tick-snapped
         except Exception:
-            pass
+            adj_premium = premium
         lot_size = get_lot_size(req.symbol)
         costs = TransactionCosts.calculate(adj_premium * req.quantity * lot_size, req.transaction_type == "SELL", is_live=True)
         trade_model = TradeModel()
