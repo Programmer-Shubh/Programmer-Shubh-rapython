@@ -1829,30 +1829,26 @@ def _friendly_margin_error(msg: str) -> str:
 
 
 def _note_margin_rejection(strat_id: int, msg: str) -> str:
-    """Margin reject count badhao; 3 consecutive par strategy ka LIVE HALT."""
+    """PEHLE margin reject par hi LIVE HALT (user rule 17-12): ek rejected
+    order ke baad 3 baar dobara order na jaye. Pehle 3 reject tak wait karte
+    the - broker me har symbol 3 baar dikhta tha. Ab 1 hi order, reject hone
+    par live band (funds add karke Live ON dobara dabana padta hai)."""
     try:
         sid = int(strat_id or 0)
     except Exception:
         sid = 0
     if not sid:
         return ""
-    try:
-        n = int(float(_setting_get(_margin_fail_key(sid), "0") or 0)) + 1
-    except Exception:
-        n = 1
-    _setting_set(_margin_fail_key(sid), str(n))
     reason = _friendly_margin_error(msg)
-    if n >= 3:
-        # Live OFF (fail-safe) + reason persist (UI me dikhega)
-        try:
-            from routes.strategies import _strat_live_key
-            _setting_set(_strat_live_key(sid), "0")
-        except Exception:
-            pass
-        _setting_set(_margin_halt_key(sid), reason)
-        return (reason + " (Live auto-HALT: 3 consecutive margin rejects - "
-                "funds deposit karke Live ON dobara karo.)")
-    return reason + f" (Live auto-HALT par {3 - n} aur reject hote to band ho jayega.)"
+    try:
+        from routes.strategies import _strat_live_key
+        _setting_set(_strat_live_key(sid), "0")
+    except Exception:
+        pass
+    _setting_set(_margin_halt_key(sid), reason)
+    _setting_set(_margin_fail_key(sid), "1")
+    return (reason + " (Live auto-HALT: margin reject par turant band - "
+            "3 baar repeat nahi. Funds deposit karke Live ON dobara karo.)")
 
 
 async def _fyers_available_margin(max_age: float = _MARGIN_TTL):
