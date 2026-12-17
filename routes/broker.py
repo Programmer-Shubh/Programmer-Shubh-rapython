@@ -160,6 +160,8 @@ class LiveOrderRequest(BaseModel):
     dry_run: bool = False
     trade_type: str = "intraday"
     strategy_id: int = 0
+    # TEMPORARY verification bypass (3 PM cutoff) - explicit flag only.
+    force_entry: bool = False
 
 
 class LiveToggleRequest(BaseModel):
@@ -2201,8 +2203,12 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         try:
             from core.services.sl_monitor import entry_open_ist as _eok5
             from core.services.sl_monitor import entry_block_reason as _ebr5
-            if not bool(_eok5()) and not req.dry_run:
+            if not bool(_eok5()) and not req.dry_run and not req.force_entry:
                 return {"error": _ebr5()}
+            if req.force_entry and not req.dry_run:
+                import logging as _lgf
+                _lgf.getLogger(__name__).warning(
+                    "ENTRY CUTOFF BYPASSED via force_entry (verification only)")
         except Exception:
             pass
         # Official-lot gate (fail-closed, REAL MONEY): unverified lot par
