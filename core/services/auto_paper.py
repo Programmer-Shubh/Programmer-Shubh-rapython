@@ -1531,12 +1531,12 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                             "rolled_to": _lres.get("rolled_to", ""),
                             "strike_snapped": None})
                         _done = True
-                        continue
-                    notes.append(f"{s.get('name')}: LIVE fail ({str(_lres.get('error') or 'unknown')[:160]}) - paper par gayi")
+                        # BOTH ON: LIVE ke saath paper trade bhi - dono sankhya same.
+                    else:
+                        notes.append(f"{s.get('name')}: LIVE fail ({str(_lres.get('error') or 'unknown')[:160]}) - paper par gayi")
                 except Exception as e:
                     notes.append(f"{s.get('name')}: LIVE crash ({str(e)[:160]}) - paper par gayi")
-                if _done:
-                    continue
+                # yahan '_done' par continue NAHI: har signal par paper trade banti hai.
                 try:
                     _has_open_paper = bool(db.fetch_one(
                         "SELECT id FROM paper_trades WHERE strategy_id=? AND status='open' "
