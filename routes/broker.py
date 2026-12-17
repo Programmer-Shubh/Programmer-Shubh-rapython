@@ -2158,17 +2158,43 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         # se pehle return kar do, taaki broker down/429 par dry_run preview
         # bhi 502 na de.
         if req.dry_run:
+            # Dry-run SL/TP preview (local, no network): dikhata hai ki real
+            # order ke saath SL/TP offsets (points) lage honge ya nahi.
+            _dry_pv = {"broker": "fyers", "symbol": symbol,
+                       "strike": float(req.strike or 0),
+                       "expiry": str(req.expiry or "")[:10],
+                       "side": str(req.transaction_type or "BUY").upper(),
+                       "lots": max(1, int(req.quantity or 1)),
+                       "lot_size": get_lot_size(symbol),
+                       "quantity": max(1, int(req.quantity or 1)) * get_lot_size(symbol),
+                       "order_type": "MARKET", "product": "INTRADAY",
+                       "ltp": 0, "price_source": "none",
+                       "note": "Preview only - nothing sent to broker."}
+            try:
+                from utils.helpers import model_premium as _dry_mp, sltp_premium_level as _dry_sl
+                _dry_ref = float(_dry_mp(float(req.strike or 0), float(req.strike or 0), 0.3,
+                                         str(req.option_type or "CE").upper(), symbol) or 0)
+                _dry_txn = str(req.transaction_type or "BUY").upper()
+                _dry_lot = get_lot_size(symbol)
+                _dry_slv = float(_dry_sl(_dry_ref, float(req.stop_loss or 0),
+                                         max(1, int(req.quantity or 1)), _dry_lot,
+                                         _dry_txn, True, unit=req.sl_unit or "pt") or 0)
+                _dry_tpv = float(_dry_sl(_dry_ref, float(req.take_profit or 0),
+                                         max(1, int(req.quantity or 1)), _dry_lot,
+                                         _dry_txn, False, unit=req.tp_unit or "pt") or 0)
+                if _dry_ref > 0 and _dry_slv > 0 and _dry_tpv > 0:
+                    _buy = _dry_txn != "SELL"
+                    _soff = (_dry_ref - _dry_slv) if _buy else (_dry_slv - _dry_ref)
+                    _toff = (_dry_tpv - _dry_ref) if _buy else (_dry_ref - _dry_tpv)
+                    _dry_pv["stop_loss"] = round(_dry_slv, 2)
+                    _dry_pv["take_profit"] = round(_dry_tpv, 2)
+                    _dry_pv["tpsl_sl_offset"] = round(max(0.0, _soff), 2)
+                    _dry_pv["tpsl_tp_offset"] = round(max(0.0, _toff), 2)
+                    _dry_pv["tpsl_attached"] = True
+            except Exception:
+                pass
             return {"success": True, "dry_run": True,
-                    "preview": {"broker": "fyers", "symbol": symbol,
-                                "strike": float(req.strike or 0),
-                                "expiry": str(req.expiry or "")[:10],
-                                "side": str(req.transaction_type or "BUY").upper(),
-                                "lots": max(1, int(req.quantity or 1)),
-                                "lot_size": get_lot_size(symbol),
-                                "quantity": max(1, int(req.quantity or 1)) * get_lot_size(symbol),
-                                "order_type": "MARKET", "product": "INTRADAY",
-                                "ltp": 0, "price_source": "none",
-                                "note": "Preview only - nothing sent to broker."},
+                    "preview": _dry_pv,
                     "note": "Preview only - nothing sent to broker."}
         # DATA-DRIVEN SL/TP (user rule 2026-11): a strategy-triggered order ALWAYS
         # uses the SL/TP saved on that strategy (DB), never a caller's hardcoded
