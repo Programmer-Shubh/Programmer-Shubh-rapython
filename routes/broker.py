@@ -160,10 +160,6 @@ class LiveOrderRequest(BaseModel):
     dry_run: bool = False
     trade_type: str = "intraday"
     strategy_id: int = 0
-    # TEMPORARY verification bypass (3 PM cutoff) - explicit flag only.
-    force_entry: bool = False
-    # TEMPORARY: skip slow quote tiers but KEEP LIMIT-at-LTP order path.
-    limit_only: bool = False
 
 
 class LiveToggleRequest(BaseModel):
@@ -2205,12 +2201,8 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         try:
             from core.services.sl_monitor import entry_open_ist as _eok5
             from core.services.sl_monitor import entry_block_reason as _ebr5
-            if not bool(_eok5()) and not req.dry_run and not req.force_entry:
+            if not bool(_eok5()) and not req.dry_run:
                 return {"error": _ebr5()}
-            if req.force_entry and not req.dry_run:
-                import logging as _lgf
-                _lgf.getLogger(__name__).warning(
-                    "ENTRY CUTOFF BYPASSED via force_entry (verification only)")
         except Exception:
             pass
         # Official-lot gate (fail-closed, REAL MONEY): unverified lot par
@@ -2285,8 +2277,6 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         # 54700 CE pe model Rs 16.82 < 120 => asli quote bhi nahi dekha gaya)
         # aur expiry hint bhi raw 'weekly' jata tha. Ab RESOLVED expiry +
         # REAL quote pehle, model sirf tab jab real quote fail ho.
-        # limit_only (TEMP verification): slow tiers skip, LIMIT price rakho
-        _quick = bool(fast) or bool(getattr(req, "limit_only", False))
         _exp_hint = str(req.expiry or "").strip()[:10]
         if _exp_hint:
             try:
@@ -2298,7 +2288,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             exp_ymd_f = ""
         # fast=1: Fyers quote API abhi 27s+ lataka hai -> yahan sync
         # get_contract_ltp() call skip (order broker tak pahunchna zaroori).
-        if not _quick:
+        if not fast:
             try:
                 from utils.helpers import check_min_premium as _cmp3
                 from core.services.contract_pricer import get_contract_ltp as _gcl
@@ -2337,7 +2327,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         except Exception as e:
             return {"error": f"Resolver missing: {str(e)[:120]}"}
         try:
-            if _quick:
+            if fast:
                 # Constructed symbol turant - Fyers expiry list 9s+ slow.
                 from core.services.symbol_resolver import _fyers_symbol as _cfs2, order_expiry as _coe2
                 _fe = _coe2(symbol, exp_hint or "weekly")
@@ -2421,7 +2411,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         # ---- PRE-FLIGHT margin check (REAL MONEY, Fyers) ----
         # Available margin 0 hai to order broker tak bhejna hi nahi - warna
         # har signal par ek REJECTED order (aaj 12 orders aise hi gaye).
-        if not req.dry_run and broker == "fyers" and not _quick:
+        if not req.dry_run and broker == "fyers" and not fast:
             try:
                 _am = await asyncio.wait_for(_fyers_available_margin(), timeout=4.0)
                 if _am is not None and float(_am) <= 0:
@@ -2467,7 +2457,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         _ltp_source = "none"
         # fast=1: price_source_detail() sync Fyers quote hai (diagnose me
         # 27s) - skip. MARKET order ko LTP ki zarurat nahi.
-        if not _quick:
+        if not fast:
             try:
                 from core.services.contract_pricer import price_source_detail
                 _det = price_source_detail(symbol, strike, opt, exp_ymd, fresh=False)
@@ -2479,7 +2469,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         # Fyers bhi - LIMIT-IOC buffered price par order bhejte hain; MARKET
         # sirf price na milne par fail-open fallback hai).
         _limit_px = None
-        if (not fast) or bool(getattr(req, "limit_only", False)):
+        if not fast:
             try:
                 # Fyers quote API abhi 27s+ lataka hai (diagnose se proof) ->
                 # LIMIT price ka intezaar na karo. 5s cap, warna MARKET
