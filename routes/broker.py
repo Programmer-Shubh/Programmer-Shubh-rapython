@@ -2285,6 +2285,8 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         # 54700 CE pe model Rs 16.82 < 120 => asli quote bhi nahi dekha gaya)
         # aur expiry hint bhi raw 'weekly' jata tha. Ab RESOLVED expiry +
         # REAL quote pehle, model sirf tab jab real quote fail ho.
+        # limit_only (TEMP verification): slow tiers skip, LIMIT price rakho
+        _quick = bool(fast) or bool(getattr(req, "limit_only", False))
         _exp_hint = str(req.expiry or "").strip()[:10]
         if _exp_hint:
             try:
@@ -2381,8 +2383,6 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         exp_ymd = _res.get("expiry_used", "")
         _refs = _res.get("refs", {})
         _tt = str(req.trade_type or "intraday").lower()
-        # limit_only (TEMP verification): slow tiers skip, LIMIT price rakho
-        _quick = bool(fast) or bool(getattr(req, "limit_only", False))
         # ---- FAST MODE: use local model_premium (0.1s) instead of 27s+ Fyers quote ----
         if fast:
             from utils.helpers import model_premium
