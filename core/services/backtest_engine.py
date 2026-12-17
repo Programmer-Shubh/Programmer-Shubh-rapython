@@ -3775,6 +3775,19 @@ class BacktestEngine:
             except Exception:
                 pass
 
+        # FAST-FAIL (user rule 17-12): no_real_option_premium wale strikes
+        # poori tier-ladder (2 expiry broker quotes + NSE chain network) chal
+        # kar 25s timeout tak le jate the. Scan mode me deadline/budget khatam
+        # ho to turant None - baaki strikes bhi fast skip, timeout nahi.
+        import time as _tlk
+        _scan_deadline = float(getattr(self, "_deadline", 0) or 0)
+        _scan_cap = max(2, min(int(getattr(self, "_live_fetch_budget", 40) or 40), 12))
+        _scan_used = int(getattr(self, "_live_fetch_used", 0) or 0)
+
+        def _scan_tired():
+            return ((_scan_deadline > 0 and _tlk.time() > _scan_deadline - 2.0)
+                    or _scan_used >= _scan_cap)
+
         if bool(getattr(self, "_live_signal_scan", False)):
             # SCAN FAST PATH SABSE PEHLE: ek SQL lookup. Lakehouse/chain/live
             # tiers per-contract seconds lete hain (12s budget) aur worker
@@ -3868,12 +3881,17 @@ class BacktestEngine:
                             str(self._expiry_for_date(str(date)[:10]) or "")[:10]):
                     if _cx and _cx != _exp1 and _cx not in _cands:
                         _cands.append(_cx)
-                if _cands:
+                if _cands and getattr(self, "_live_signal_scan", False) and _scan_tired():
+                    val = None  # deadline/budget khatam - network tier skip
+                elif _cands:
                     from core.services.contract_pricer import get_contract_ltps as _gcl2
                     _oc2 = (float(strike), str(option_type or "").upper())
                     for _exp2 in _cands:
+                        if getattr(self, "_live_signal_scan", False) and _scan_tired():
+                            break
                         try:
                             _px2 = _gcl2(self.bt_symbol, [_oc2], _exp2) or {}
+                            _scan_used += 1
                         except Exception:
                             _px2 = {}
                         val = _px2.get(_oc2)
@@ -3882,7 +3900,9 @@ class BacktestEngine:
                             break
             except Exception:
                 val = None
-        if not val and _live_ok and str(self.bt_symbol or "").upper() not in ("SENSEX", "BANKEX", "SENSEX50"):
+        if (not val and _live_ok
+                and str(self.bt_symbol or "").upper() not in ("SENSEX", "BANKEX", "SENSEX50")
+                and not (getattr(self, "_live_signal_scan", False) and _scan_tired())):
             # Chain-map fallback (scan only): NSE proxy chain me jo expiry
             # (NSE chain SENSEX/BANKEX kabhi nahi deta - BSE symbols ke liye
             # ye tier sirf 6s waste karta tha, isliye skip.)
@@ -3921,7 +3941,9 @@ class BacktestEngine:
         # quote (live_emptyexp path) को हमेशा ट्राई करें - भले ही chainmap
         # skip हुआ हो। यह SENSEX CE/BUY जैसी स्ट्रैटेजी के लिए जरूरी है
         # जब recorded/lakehouse डेटा उपलब्ध नहीं होता।
-        if not val and _live_ok and str(self.bt_symbol or "").upper() in ("SENSEX", "BANKEX", "SENSEX50"):
+        if (not val and _live_ok
+                and str(self.bt_symbol or "").upper() in ("SENSEX", "BANKEX", "SENSEX50")
+                and not (getattr(self, "_live_signal_scan", False) and _scan_tired())):
             try:
                 _dl_ok = True
                 try:

@@ -696,6 +696,22 @@ _LIVE_STALE_REEVAL_S = 900
 # ho jata hai.
 _LIVE_RUNNING = set()
 
+# Strict processed-bar LOCK (user rule 17-12): key =
+# (strategy_id, timeframe, bar_timestamp, side). Kayi baar timeout ke baad
+# same bar dobara evaluate hoti hai aur 6 trades ek hi candle par lag jati
+# hain. Har (sid, tf, bar_ts, side) ko EK BAAR hi process hone do - timeout ya
+# retry hone par bhi duplicate order nahi. Purana _LIVE_EVAL_BAR sirf
+# (sid, tf) tha aur timeout par mark nahi hota tha (duplicate ka root cause).
+_LIVE_BAR_LOCK = {}
+# Lock TTL = _LIVE_STALE_REEVAL_S (15 min safety valve). Stuck/stale bar
+# us window ke baad dobara evaluate hoti hai - permanent deadlock nahi.
+
+
+def _bar_side_key(sid, tf, bar_ts, side):
+    """Canonical processed-bar lock key. side = leg transaction (BUY/SELL)."""
+    return (int(sid or 0), str(tf or "").lower(),
+            str(bar_ts or "")[:16], str(side or "").upper())
+
 
 def _live_latest_bar(symbol, tf, today=None, cycle_cache=None):
     """Latest CLOSED bar ka stable key (date + bar_time), ya "" jab koi
@@ -1804,6 +1820,44 @@ def place_for_strategy(sid, signal_check="daily", timeframe=None, cycle_cache=No
                             "notes": [f"{s.get('name')}: No Re-entry after SL (rulebook) - skipped"]}
         except Exception:
             pass
+        # SL COOLDOWN (user suggestion 17-12): SL hit ke baad 1-2 candle
+        # (default 10 min = 2 x 5m) tak nayi entry band. 15-Dec wali 2-11s
+        # ki lagataar 5 haar isi turant re-entry se thi. Purana "RE ASAP"
+        # policy bhi ab cooldown respect karta hai. Config:
+        # advanced_options.sl_cooldown_min (default 10), 0 = band.
+        try:
+            _ao_cd = adv0 or {}
+            if isinstance(_ao_cd, str):
+                _ao_cd = _js.loads(_ao_cd or "{}")
+            _cd_min = float((_ao_cd or {}).get("sl_cooldown_min", 10) or 0)
+            if _cd_min > 0:
+                _last_sl = db.fetch_one(
+                    "SELECT exit_status, updated_at, exit_date FROM paper_trades "
+                    "WHERE strategy_id=? AND status!='open' "
+                    "ORDER BY updated_at DESC, id DESC LIMIT 1", [sid])
+                if _last_sl and any(k in str(_last_sl.get("exit_status") or "").lower()
+                                    for k in ("stoploss", "trailing_lock")):
+                    _sl_ts = str(_last_sl.get("updated_at") or "")
+                    _sl_age_min = -1.0
+                    if _sl_ts:
+                        try:
+                            import datetime as _dtc
+                            _sl_dt = _dtc.datetime.fromisoformat(_sl_ts.replace("Z", "+00:00"))
+                            if _sl_dt.tzinfo is None:
+                                _sl_dt = _sl_dt.replace(tzinfo=_dtc.timezone.utc)
+                            _sl_age_min = (_dtc.datetime.now(_dtc.timezone.utc) - _sl_dt).total_seconds() / 60.0
+                        except Exception:
+                            _sl_age_min = -1.0
+                    if _sl_age_min < 0:
+                        # updated_at parse na ho to exit_date (din) se comparison
+                        _ed = str(_last_sl.get("exit_date") or "")[:10]
+                        _sl_age_min = 0.0 if _ed >= str(today)[:10] else 9999.0
+                    if _sl_age_min < _cd_min:
+                        return {"placed": placed,
+                                "notes": [f"{s.get('name')}: SL cooldown {_cd_min:g}min "
+                                          f"(abhi {_sl_age_min:.1f}min) - re-entry skip"]}
+        except Exception:
+            pass
         try:
             legs = _js.loads(s.get("legs") or "[]")
         except Exception:
@@ -1934,6 +1988,32 @@ def live_signal_pass(min_interval=240):
                                                today=_today_lv,
                                                cycle_cache=_cycle_cache)
                 _bar_key = (_s.get("id"), _tf)
+                # STRICT per-(sid, tf, bar_ts, side) processed-bar LOCK:
+                # timeout/retry ke baad bhi ek hi candle par dobara order nahi.
+                # Saath ka side-derived key leg transaction se banta hai (legs
+                # abhi nahi parse kiye - neeche _lock_side nikala jata hai).
+                _lock_side = ""
+                try:
+                    import json as _jslk
+                    _lk_legs = _jslk.loads(_s.get("legs") or "[]")
+                    _lk_sides = sorted({str((_l or {}).get("transaction") or "BUY").upper()
+                                        for _l in _lk_legs if isinstance(_l, dict)})
+                    _lock_side = "|".join(_lk_sides)
+                except Exception:
+                    _lock_side = "ANY"
+                _lock_key = _bar_side_key(_s.get("id"), _tf, _latest_bar, _lock_side)
+                _now_lk = time.time()
+                with _LOCK:
+                    # TTL expire karo (purana lock hatao)
+                    for _lk in [k for k, v in _LIVE_BAR_LOCK.items()
+                                if _now_lk - float(v or 0) > _LIVE_STALE_REEVAL_S]:
+                        _LIVE_BAR_LOCK.pop(_lk, None)
+                    _already_locked = _lock_key in _LIVE_BAR_LOCK
+                    if not _already_locked and _latest_bar:
+                        _LIVE_BAR_LOCK[_lock_key] = _now_lk
+                if _already_locked and _latest_bar:
+                    return {"placed": [], "notes": [f"{_tf} processed-bar lock ({_lock_side}) - is candle par pehle hi evaluate/order hua, duplicate skip"],
+                            "_waiting": True, "_eval_ms": 0}
                 if _latest_bar:
                     with _LOCK:
                         _seen = (_LIVE_EVAL_BAR.get(_bar_key) == _latest_bar

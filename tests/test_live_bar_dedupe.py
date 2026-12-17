@@ -58,6 +58,10 @@ def _clear(ap):
     ap._LIVE_EVAL_BAR.pop((SID, "5m"), None)
     ap._LIVE_EVAL_TS.pop((SID, "5m"), None)
     ap._LIVE_RUNNING.discard(SID)
+    # Strict processed-bar lock (17-12) - clear for test isolation
+    for k in [k for k in list(ap._LIVE_BAR_LOCK)
+              if k and k[0] == SID]:
+        ap._LIVE_BAR_LOCK.pop(k, None)
 
 
 def test_same_bar_evaluated_once_new_bar_reevaluates(monkeypatch):
