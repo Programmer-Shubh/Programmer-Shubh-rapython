@@ -1879,9 +1879,6 @@ async def _fyers_available_margin(max_age: float = _MARGIN_TTL):
     return val
 
 
-_LIMIT_DIAG = {}
-
-
 async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str, txn: str,
                               buffer_mult: float = 1.0, cross: bool = False,
                               quick: bool = False):
@@ -1914,9 +1911,6 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
     _t_start = _tb.time()
     ltp = 0.0
     src = ""
-    _LIMIT_DIAG.clear()
-    _LIMIT_DIAG.update({"quick": bool(quick), "symbol": symbol,
-                        "strike": strike, "opt": opt, "expiry": exp_ymd})
     try:
         if quick:
             # fast_limit: sirf Fyers order-book 'lp' - slow quote/NSE tiers
@@ -1931,8 +1925,6 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
                 _fyq = _fyers_client(_get_config("fyers") or {})
                 _obq = await _aoq.wait_for(_fyq.get_order_book(), timeout=6.0)
                 _rowsq = ((_obq or {}).get("data") or {}).get("orderBook") or []
-                _LIMIT_DIAG.update({"want": _want, "rows": len(_rowsq) if isinstance(_rowsq, list) else 0,
-                                    "ob_data_keys": list(((_obq or {}).get("data") or {}).keys())[:5]})
                 for _rq in (_rowsq if isinstance(_rowsq, list) else []):
                     if str(_rq.get("symbol") or "") != _want:
                         continue
@@ -1947,9 +1939,8 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
                             break
                     if ltp > 0:
                         break
-            except Exception as _eq:
+            except Exception:
                 ltp, src = 0.0, ""
-                _LIMIT_DIAG["error"] = str(_eq)[:160]
         else:
             from core.services.contract_pricer import get_contract_ltps
             _srcs = {}
@@ -2550,8 +2541,6 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             "PRICE CTX %s %s%s %s signal=%s quote=%s ltp=%s limit=%s src=%s" %
             (symbol, strike, opt, exp_ymd, _signal_time, _quote_time or "-",
              _ltp_price, _limit_px or 0, _ltp_source))
-        # TEMP diagnostic (order-book LTP debug) - hatayega verify ke baad.
-        preview["limit_diag"] = dict(_LIMIT_DIAG)
         if _limit_px:
             preview["limit_price"] = _limit_px
             if preview.get("broker") == "fyers":
