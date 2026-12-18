@@ -486,6 +486,50 @@ def _fyers_chain_ltp(symbol, expiry_ymd, contracts):
     return res
 
 
+def _fyers_orderbook_ltp(symbol, contracts, expiry_ymd):
+    """{(strike, OPT): LTP} from Fyers ORDER BOOK field 'lp'.
+
+    Ye ALAG endpoint (/api/v3/orders) hai - quote API (/data/quotes) jab
+    Standard-plan 5000/day limit se 429 de, tab bhi yahi real LTP milta
+    hai jo Fyers UI order book me 'LTP' column me dikhta hai. Isi se live
+    LIMIT banta hai taaki broker ki 10% price-protection band na lage.
+    """
+    res = {}
+    try:
+        app_id, token = _fyers_auth()
+        if not app_id or not token:
+            return res
+        from core.services.symbol_resolver import _fyers_symbol as _fsym
+        want = {}
+        for s, o in (contracts or []):
+            try:
+                _k = (float(s), str(o).upper())
+                want[_fsym(symbol, expiry_ymd, _k[0], _k[1])] = _k
+            except Exception:
+                pass
+        if not want:
+            return res
+        body = _fyers_get("/api/v3/orders", app_id, token, timeout=5)
+        rows = ((body or {}).get("data") or {}).get("orderBook") or []
+        for row in (rows if isinstance(rows, list) else []):
+            if not isinstance(row, dict):
+                continue
+            _k = want.get(str(row.get("symbol") or ""))
+            if not _k:
+                continue
+            for _f in ("lp", "ltp", "lastPrice"):
+                try:
+                    _v = float(row.get(_f, 0) or 0)
+                except Exception:
+                    _v = 0
+                if _v > 0:
+                    res[_k] = _v
+                    break
+    except Exception:
+        pass
+    return res
+
+
 _FYERS_QUOTE_BASES = ("/data/quotes?symbols=", "/api/v3/quotes?symbols=",
                       "/api/v2/quotes?symbols=")
 
@@ -956,6 +1000,18 @@ def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=Non
                 for _k, _v in _ab.items():
                     live[_k] = _v
                     _tier[_k] = "broker-quote"
+        except Exception:
+            pass
+        # Tier 1d: Fyers ORDER BOOK LTP ('lp') - quote API 429 par bhi real
+        # tick milta hai (wahi LTP jo Fyers UI dikhata hai). LIMIT isi par
+        # banta hai -> broker ki 10% price-protection band se bachao.
+        try:
+            still = [k for k in missing if k not in live]
+            if still and not _over():
+                _ob = _fyers_orderbook_ltp(sym, still, expiry_ymd)
+                for _k, _v in _ob.items():
+                    live[_k] = float(_v)
+                    _tier[_k] = "order-book"
         except Exception:
             pass
         for key in missing:

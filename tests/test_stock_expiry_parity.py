@@ -230,6 +230,22 @@ def test_live_limit_refuses_cached_quote(monkeypatch):
     assert asyncio.run(_broker_limit_price("NIFTY", "CE", 25650, "2026-12-22", "BUY")) is None
 
 
+def test_live_limit_uses_order_book_ltp(monkeypatch):
+    """Fyers quote API 429 ke baad order-book 'lp' se real LTP - LIMIT usi par."""
+    from routes.broker import _broker_limit_price
+
+    def _ob(symbol, contracts, expiry_ymd="", fresh=False, sources=None):
+        assert fresh is True
+        if sources is not None:
+            for k in contracts:
+                sources[(float(k[0]), str(k[1]).upper())] = "order-book"
+        return {(float(contracts[0][0]), "CE"): 190.3}
+
+    monkeypatch.setattr(CP, "get_contract_ltps", _ob)
+    px = asyncio.run(_broker_limit_price("NIFTY", "CE", 25650, "2026-12-22", "BUY"))
+    assert px == 190.3, px
+
+
 def test_live_limit_uses_broker_quote(monkeypatch):
     """LIMIT = exact fresh broker LTP (paper entry bhi yahi number dikhata hai)."""
     from routes.broker import _broker_limit_price
