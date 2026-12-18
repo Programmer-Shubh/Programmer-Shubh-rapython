@@ -160,6 +160,10 @@ class LiveOrderRequest(BaseModel):
     dry_run: bool = False
     trade_type: str = "intraday"
     strategy_id: int = 0
+    # PERMANENT fast LIMIT path: fresh-LTP LIMIT order, par slow prechecks
+    # (Fyers expiry list / min-premium quote / margin preflight) skip - taaki
+    # order Render ke 60s edge timeout ke andar broker tak pahunche.
+    fast_limit: bool = False
 
 
 class LiveToggleRequest(BaseModel):
@@ -2295,6 +2299,9 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         # aur expiry hint bhi raw 'weekly' jata tha. Ab RESOLVED expiry +
         # REAL quote pehle, model sirf tab jab real quote fail ho.
         _exp_hint = str(req.expiry or "").strip()[:10]
+        # _quick: fast=1 (pure MARKET) ya fast_limit=1 (fresh-LTP LIMIT, slow
+        # prechecks skip). Dono ka matlab: 60s edge timeout se pehle order bhejo.
+        _quick = bool(fast) or bool(getattr(req, "fast_limit", False))
         if _exp_hint:
             try:
                 from core.services.contract_pricer import resolve_expiry_hint as _reh_f
@@ -2303,9 +2310,10 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 exp_ymd_f = _exp_hint
         else:
             exp_ymd_f = ""
-        # fast=1: Fyers quote API abhi 27s+ lataka hai -> yahan sync
-        # get_contract_ltp() call skip (order broker tak pahunchna zaroori).
-        if not fast:
+        # fast=1 / fast_limit=1: Fyers quote API abhi 27s+ lataka hai ->
+        # yahan sync get_contract_ltp() call skip (order broker tak pahunchna
+        # zaroori). LIMIT price niche alag, 5s-capped fresh call se banta hai.
+        if not _quick:
             try:
                 from utils.helpers import check_min_premium as _cmp3
                 from core.services.contract_pricer import get_contract_ltp as _gcl
@@ -2344,7 +2352,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         except Exception as e:
             return {"error": f"Resolver missing: {str(e)[:120]}"}
         try:
-            if fast:
+            if _quick:
                 # Constructed symbol turant - Fyers expiry list 9s+ slow.
                 from core.services.symbol_resolver import _fyers_symbol as _cfs2, order_expiry as _coe2
                 _fe = _coe2(symbol, exp_hint or "weekly")
@@ -2428,7 +2436,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         # ---- PRE-FLIGHT margin check (REAL MONEY, Fyers) ----
         # Available margin 0 hai to order broker tak bhejna hi nahi - warna
         # har signal par ek REJECTED order (aaj 12 orders aise hi gaye).
-        if not req.dry_run and broker == "fyers" and not fast:
+        if not req.dry_run and broker == "fyers" and not _quick:
             try:
                 _am = await asyncio.wait_for(_fyers_available_margin(), timeout=4.0)
                 if _am is not None and float(_am) <= 0:
@@ -2678,8 +2686,15 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 # timeout. Ek hi buffered attempt: fill na ho to MARKET
                 # fail-open (neeche) - order time par broker tak jayega.
                 for _mult, _cross in ((1.0, False),):
-                    _px_i = await _broker_limit_price(symbol, opt, strike, exp_ymd, txn,
-                                                      buffer_mult=_mult, cross=_cross)
+                    try:
+                        # Render 60s edge timeout se bachao: send-time quote
+                        # bhi 5s se zyada wait nahi karta (preview ki tarah).
+                        _px_i = await asyncio.wait_for(
+                            _broker_limit_price(symbol, opt, strike, exp_ymd, txn,
+                                                buffer_mult=_mult, cross=_cross),
+                            timeout=5.0)
+                    except Exception:
+                        _px_i = None
                     if not _px_i or float(_px_i) <= 0:
                         _unfilled_note = "safe limit price fresh nahi mila"
                         # Quotes chale gaye -> neeche MARKET fail-open
@@ -2733,7 +2748,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                                             "buffer_mult": _mult or 1, "cross": _cross,
                                             "validity": "IOC"})
                     await _fy_persist()
-                    if fast:
+                    if _quick:
                         # Order broker me gaya - abhi response do (fill verify
                         # 6s+ aur delay). Position record limit-price se banega,
                         # asli fill tick/order-book se update ho jayega.
@@ -2794,7 +2809,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 broker_ref = preview["symbol"]
                 _order_attempts.append({"order_id": order_id, "order_type": "MARKET"})
                 await _fy_persist()
-                if fast:
+                if _quick:
                     # Order broker me gaya - fill verify 6s+ mat karo,
                     # response turant do. Asli fill tick se update hoga.
                     _fill_px, _st, _row = None, "", None
