@@ -1915,10 +1915,32 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
         if quick:
             # fast_limit: sirf Fyers order-book 'lp' - slow quote/NSE tiers
             # skip, warna 40s+ lag kar Render edge timeout (502) deta tha.
-            from core.services.contract_pricer import _fyers_orderbook_ltp
-            _m = _fyers_orderbook_ltp(symbol, [(strike, opt)], exp_ymd)
-            ltp = float(_m.get((float(strike), str(opt).upper()), 0) or 0)
-            src = "order-book" if ltp > 0 else ""
+            # Sync pricer quote API 429 se block hota hai; yahin ASYNC Fyers
+            # client use karte hain jo order book reliably padhta hai (usse
+            # hi /api/broker/orders kaam karta hai).
+            try:
+                import asyncio as _aoq
+                from core.services.symbol_resolver import _fyers_symbol as _fsq
+                _want = _fsq(symbol, exp_ymd, float(strike), str(opt).upper())
+                _fyq = _fyers_client(_get_config("fyers") or {})
+                _obq = await _aoq.wait_for(_fyq.get_order_book(), timeout=6.0)
+                _rowsq = ((_obq or {}).get("data") or {}).get("orderBook") or []
+                for _rq in (_rowsq if isinstance(_rowsq, list) else []):
+                    if str(_rq.get("symbol") or "") != _want:
+                        continue
+                    for _fq in ("lp", "ltp", "lastPrice"):
+                        try:
+                            _vq = float(_rq.get(_fq, 0) or 0)
+                        except Exception:
+                            _vq = 0
+                        if _vq > 0:
+                            ltp = _vq
+                            src = "order-book"
+                            break
+                    if ltp > 0:
+                        break
+            except Exception:
+                ltp, src = 0.0, ""
         else:
             from core.services.contract_pricer import get_contract_ltps
             _srcs = {}
