@@ -292,7 +292,13 @@ class FyersV3:
         # 3 retries = duplicate broker order ka khata risk. Par GET/quote
         # ke liye 3 attempts chahiye (proxy 407 -> direct fallback).
         _is_order = (method == "POST" and "orders" in str(path))
-        _attempts = 1 if _is_order else max(retries, len(modes))
+        # 407/429 = proxy/auth transport failure, broker tak request NAHI gayi
+        # -> order POST bhi EK baar direct mode try kar sakta hai (duplicate
+        # risk nahi). Baaki failures par ORDER sirf 1 attempt (duplicate se
+        # bachao).
+        _order_407_retry = False
+        _attempts = (2 if (_is_order and len(modes) > 1)
+                     else 1 if _is_order else max(retries, len(modes)))
         for attempt in range(1, _attempts + 1):
             try:
                 mode, egress_kw = modes[min(attempt - 1, len(modes) - 1)]
@@ -329,7 +335,11 @@ class FyersV3:
                         mark_proxy_407()   # 30 min direct mode (auto-recover)
                     except Exception:
                         pass
-                    if attempt < _attempts:
+                    _can_retry = (attempt < _attempts and
+                                  (not _is_order or not _order_407_retry))
+                    if _can_retry:
+                        if _is_order:
+                            _order_407_retry = True
                         logger.warning("Fyers %s: egress 407, switching to %s",
                                        path, modes[min(attempt, len(modes)-1)][0])
                         continue
@@ -372,9 +382,16 @@ class FyersV3:
                         "Fyers %s %s returned %d: %s",
                         method, path, resp.status_code, error_msg,
                     )
-                    if attempt < _attempts and resp.status_code >= 500:
+                    if (not _is_order and attempt < _attempts and
+                            resp.status_code >= 500):
                         await asyncio.sleep(2 ** attempt)
                         continue
+                    if _is_order and resp.status_code >= 500 and attempt == 1 and len(modes) > 1:
+                        # 5xx se pehle order broker tak gayi ho sakti hai ->
+                        # POST dobara nahi (duplicate risk). Direct sirf
+                        # 407/429 par (upar), yahan nahi.
+                        return {"success": False, "data": body,
+                                "error": error_msg}
                     return {"success": False, "data": body, "error": error_msg}
 
                 logger.info("Fyers %s %s succeeded", method, path)
@@ -391,6 +408,12 @@ class FyersV3:
                         mark_proxy_407()
                     except Exception:
                         pass
+                if _is_order:
+                    # POST timeout par DOBARA nahi bhejte - order broker tak
+                    # gayi ho sakti thi (duplicate order ka risk). User ko
+                    # order book check karke manually retry karna chahiye.
+                    return {"success": False, "data": {},
+                            "error": "Fyers order request timed out - order book check karo, phir manually retry"}
                 if attempt < _attempts:
                     await asyncio.sleep(2 ** attempt)
                     continue
@@ -401,6 +424,9 @@ class FyersV3:
                 }
             except httpx.RequestError as exc:
                 logger.error("Fyers %s %s request error: %s", method, path, exc)
+                if _is_order:
+                    # Transport error par bhi POST retry nahi (duplicate risk)
+                    return {"success": False, "data": {}, "error": str(exc)}
                 if attempt < retries:
                     await asyncio.sleep(2 ** attempt)
                     continue
