@@ -1502,6 +1502,24 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
             if _dist_pct > _cap:
                 notes.append(f"{s.get('name')}: {sym} {int(strike)}{opt} spot-{spot:g} ({_dist_pct:.1f}% OTM > cap {_cap:g}%) - SKIP")
                 continue
+            # PARITY FIX (18-12): jis strategy ka OPEN PAPER position hai, usi
+            # strike/expiry par LIVE order bhejo. Purane code me live ATM strike
+            # (spot badhne par 25750) gaya jabki app open position 25650 dikha
+            # rahi thi -> user ko dono alag contract dikhte the (1:21 PM order).
+            _live_expiry = ""
+            if _live_mode:
+                try:
+                    _op = db.fetch_one(
+                        "SELECT strike_price, expiry_date FROM paper_trades "
+                        "WHERE strategy_id=? AND status='open' AND symbol=? AND option_type=? "
+                        "AND (trade_mode IS NULL OR trade_mode!='live') "
+                        "ORDER BY id DESC LIMIT 1", [sid, sym, opt])
+                except Exception:
+                    _op = None
+                if _op and float(_op.get("strike_price") or 0) > 0:
+                    strike = float(_op["strike_price"])
+                    _live_expiry = str(_op.get("expiry_date") or "")[:10]
+                    notes.append(f"{s.get('name')}: live strike aligned to open paper {int(strike)}{opt}")
             # ---- ₹15 min premium guard (live + paper auto trades, user rule 28-10) ----
             # ₹15 se neeche ka premium (far-OTM junk ₹1/₹0.5/₹2.31/₹5 type) auto
             # trade me nahi lagega - na live, na paper. Yeh order placement ke
@@ -1530,7 +1548,7 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                     _lreq = LiveOrderRequest(
                         symbol=sym, option_type=opt, transaction_type=txn,
                         quantity=max(1, int(leg.get("lots") or 1)),
-                        strike=float(strike or 0), expiry=str(leg.get("expiry_date") or leg.get("expiry") or ""),
+                        strike=float(strike or 0), expiry=_live_expiry or str(leg.get("expiry_date") or leg.get("expiry") or ""),
                         stop_loss=sl, take_profit=tp, sl_unit=sl_u, tp_unit=tp_u,
                         trade_type="intraday",
                         strategy_id=int(sid or 0), dry_run=False)
