@@ -326,25 +326,32 @@ class FyersV3:
                 # retry - sirf GET/quote (order ke liye 1 attempt, duplicate
                 # risk). Ye "407 Proxy Authentication Required" wala bug hai.
                 if resp.status_code in (407, 429):
-                    # 429 yahan aksar EGRESS PROXY (snipy free plan) ka hota
-                    # hai, Fyers ka nahi - egress-test ne proof diya
-                    # (proxy_error: 429, direct_ip: OK). Dono 407 aur 429
-                    # par 30 min direct mode - auto-recover.
-                    try:
-                        from core.services.egress_proxy import mark_proxy_407
-                        mark_proxy_407()   # 30 min direct mode (auto-recover)
-                    except Exception:
-                        pass
+                    # IMPORTANT: 407/429 PROXY mode me = egress auth/limit
+                    # issue (30 min direct). 429 DIRECT mode me = FYERS ka
+                    # 5000-requests/day quota - yahan proxy ko disable mat
+                    # karo (usse koi fayda nahi, order phir bhi 429 hi degi).
+                    if mode == "egress-proxy":
+                        try:
+                            from core.services.egress_proxy import mark_proxy_407
+                            mark_proxy_407()   # 30 min direct mode (auto-recover)
+                        except Exception:
+                            pass
                     _can_retry = (attempt < _attempts and
                                   (not _is_order or not _order_407_retry))
                     if _can_retry:
                         if _is_order:
                             _order_407_retry = True
-                        logger.warning("Fyers %s: egress 407, switching to %s",
-                                       path, modes[min(attempt, len(modes)-1)][0])
+                        logger.warning("Fyers %s: %s %s, switching to %s",
+                                       path, mode, resp.status_code,
+                                       modes[min(attempt, len(modes)-1)][0])
                         continue
-                    return {"success": False, "data": {},
-                            "error": "Proxy 407 (auth expire) - direct mode 30 min, retry karo"}
+                    if mode == "egress-proxy":
+                        _err = "Proxy 407/429 (auth expire/limit) - direct mode 30 min, retry karo"
+                    else:
+                        _bmsg = str(body.get("message") or body.get("error") or "")
+                        _err = ("Fyers 429 - Standard plan 5000 requests/day quota khatam. "
+                                + (_bmsg[:160] if _bmsg else "Quota reset/upgrade ke baad retry karo."))
+                    return {"success": False, "data": body, "error": _err}
 
                 if resp.status_code == 401:
                     logger.warning("Fyers token expired or invalid")
