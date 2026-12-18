@@ -257,6 +257,22 @@ def get_live_chain(symbol: str, expiry: str = ""):
     req_expiry = str(expiry or "").strip()[:10]
     if req_expiry.lower() in ("live", "live data", ""):
         req_expiry = ""
+
+    def _chain_spot(_s):
+        # get_live_spot pehle (SENSEX 14s vs get_spot_price 33s) - chain
+        # endpoint 60s edge timeout me na jaye.
+        try:
+            _d = live.get_live_spot(_s) or {}
+            _v = float(_d.get("spot") or 0)
+            if _v > 0:
+                return _v
+        except Exception:
+            pass
+        try:
+            return float(live.get_spot_price(_s) or 0)
+        except Exception:
+            return 0.0
+
     # 0) Real NSE chain (exact NSE live prices). Local = direct; cloud = via
     # configured egress proxy (fixed IP) — ab Render par bhi NSE chain load
     # hoti hai aur live prices NSE se match karte hain. Pehle cloud par NSE
@@ -290,7 +306,7 @@ def get_live_chain(symbol: str, expiry: str = ""):
             if _chain:
                 _exp = req_expiry if (req_expiry and req_expiry in _chain) else sorted(_chain.keys())[-1]
                 _emap = _chain.get(_exp) or {}
-                _spot = live.get_spot_price(sym)
+                _spot = _chain_spot(sym)
                 _atm = round(_spot / _step) * _step if _spot > 0 else 0
                 _rows = []
                 for _st in sorted(_emap):
@@ -323,7 +339,7 @@ def get_live_chain(symbol: str, expiry: str = ""):
         if expiries:
             chain = bhav.get_option_chain(symbol, dates[0], expiries[0])
     # 2) Get spot price: live (NSE/Stooq/Google, no Yahoo) -> DB
-    spot = live.get_spot_price(symbol)
+    spot = _chain_spot(symbol)
     step = get_strike_step(symbol)
     atm = round(spot / step) * step if spot > 0 else 0
     # 2b) ONE shared pricer for every contract (same function the positions
@@ -399,6 +415,32 @@ def get_live_chain(symbol: str, expiry: str = ""):
             px = get_contract_ltps(sym, contracts, expiry_use, sources=_pxsrc)
         except Exception:
             px = {}
+        # LAST RESORT (18-12): Fyers quote limit (429) / NSE block ki wajah se
+        # real tier fail ho jate hain to chain khali (0) nahi chhodte. Live
+        # spot se model premium dikhate hain aur source "model" label karte
+        # hain. Paper entry bhi isi fallback ka use karti hai (place_trade),
+        # isliye chain aur entry ek hi number par rehte hain.
+        if spot > 0 and expiry_use:
+            try:
+                import datetime as _mdt
+                _dte = 7
+                try:
+                    _ed = _mdt.datetime.strptime(str(expiry_use)[:10], "%Y-%m-%d")
+                    _diff = (_ed - _mdt.datetime.now()).days
+                    _dte = max(1, _diff) if _diff <= 30 else 7
+                except Exception:
+                    pass
+                from utils.helpers import model_premium as _mpc
+                for _s in all_strikes:
+                    for _o in ("CE", "PE"):
+                        if float(px.get((float(_s), _o), 0) or 0) <= 0:
+                            _v = float(_mpc(spot, float(_s), _dte, _o, symbol=sym) or 0)
+                            if _v > 0:
+                                px[(float(_s), _o)] = round(_v, 2)
+                                if _pxsrc is not None:
+                                    _pxsrc[(float(_s), _o)] = "model"
+            except Exception:
+                pass
         # HONEST source label (user rule 27-10-2026): pehle sirf token hone
         # par "broker" likha jata tha, chahe price model/db fallback se aaya
         # ho -> user Fyers se compare karke mismatch samajhta tha. Ab asli
