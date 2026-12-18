@@ -1880,7 +1880,8 @@ async def _fyers_available_margin(max_age: float = _MARGIN_TTL):
 
 
 async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str, txn: str,
-                              buffer_mult: float = 1.0, cross: bool = False):
+                              buffer_mult: float = 1.0, cross: bool = False,
+                              quick: bool = False):
     """LIMIT price = the SHARED contract LTP (contract_pricer) + SAFE side
     buffer (user fix: market-order wild slippage band).
 
@@ -1911,19 +1912,27 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
     ltp = 0.0
     src = ""
     try:
-        from core.services.contract_pricer import get_contract_ltps
-        _srcs = {}
-        # FIX (18-12): fresh=True - 10s price-cache READ skip karo. Purana
-        # fresh=False cached tick se LIMIT banta tha jabki paper/dashboard
-        # fresh tick dikhate the -> LIMIT LTP se 15-20% upar gaya.
-        _res = get_contract_ltps(symbol, [(strike, opt)], exp_ymd,
-                                 fresh=True, sources=_srcs)
-        for _v in _res.values():
-            ltp = float(_v or 0)
-            break
-        for _v in _srcs.values():
-            src = str(_v or "")
-            break
+        if quick:
+            # fast_limit: sirf Fyers order-book 'lp' - slow quote/NSE tiers
+            # skip, warna 40s+ lag kar Render edge timeout (502) deta tha.
+            from core.services.contract_pricer import _fyers_orderbook_ltp
+            _m = _fyers_orderbook_ltp(symbol, [(strike, opt)], exp_ymd)
+            ltp = float(_m.get((float(strike), str(opt).upper()), 0) or 0)
+            src = "order-book" if ltp > 0 else ""
+        else:
+            from core.services.contract_pricer import get_contract_ltps
+            _srcs = {}
+            # FIX (18-12): fresh=True - 10s price-cache READ skip karo. Purana
+            # fresh=False cached tick se LIMIT banta tha jabki paper/dashboard
+            # fresh tick dikhate the -> LIMIT LTP se 15-20% upar gaya.
+            _res = get_contract_ltps(symbol, [(strike, opt)], exp_ymd,
+                                     fresh=True, sources=_srcs)
+            for _v in _res.values():
+                ltp = float(_v or 0)
+                break
+            for _v in _srcs.values():
+                src = str(_v or "")
+                break
     except Exception:
         ltp, src = 0.0, ""
     # Sirf REAL live tick se LIMIT banta hai. 'cache'/'db-close'/'model'
@@ -2491,7 +2500,8 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 # Fyers quote slow hai: 5s cap, warna MARKET fail-open.
                 import asyncio as _adl
                 _limit_px = await _adl.wait_for(
-                    _broker_limit_price(symbol, opt, strike, exp_ymd, txn),
+                    _broker_limit_price(symbol, opt, strike, exp_ymd, txn,
+                                        quick=bool(getattr(req, "fast_limit", False))),
                     timeout=5.0)
             except Exception:
                 _limit_px = None
@@ -2691,7 +2701,8 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                         # bhi 5s se zyada wait nahi karta (preview ki tarah).
                         _px_i = await asyncio.wait_for(
                             _broker_limit_price(symbol, opt, strike, exp_ymd, txn,
-                                                buffer_mult=_mult, cross=_cross),
+                                                buffer_mult=_mult, cross=_cross,
+                                                quick=bool(getattr(req, "fast_limit", False))),
                             timeout=5.0)
                     except Exception:
                         _px_i = None
