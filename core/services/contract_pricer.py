@@ -385,12 +385,22 @@ def _fyers_expiry_list() -> list:
     return sorted(set(out))
 
 
-def _fyers_get(path: str, app_id: str, token: str, timeout: int = 8):
+_FYERS_429_UNTIL = 0.0   # quota breaker: 429 ke baad 5 min tak quote/chain skip
+
+
+def _fyers_get(path: str, app_id: str, token: str, timeout: int = 8,
+               quota_guard: bool = True):
     """GET on Fyers v3 host. Returns parsed json dict or {}.
 
-    429 (rate limit / Cloudflare) par ek chhota retry - warna ek hi burst
-    me poora quote tier chhoot jata tha aur order model price par chala
-    jata tha."""
+    FIX (18-12): 429 par 3 retries aur 4 chain paths x 3 quote paths - ek
+    chain refresh me 20+ Fyers calls (har 8s me refresh) => 5000/day quota
+    ghanto me khatam. Ab 429 = 5-min circuit breaker; us dauran quota
+    bachane ke liye koi Fyers quote/chain call nahi (doosre tiers chalein).
+    quota_guard=False sirf order-book LTP ke liye (alag endpoint, LIMIT ka
+    source)."""
+    import time as _tq
+    if quota_guard and _tq.time() < _FYERS_429_UNTIL:
+        return {}
     try:
         import requests
         url = f"https://api-t1.fyers.in{path}"
@@ -409,14 +419,10 @@ def _fyers_get(path: str, app_id: str, token: str, timeout: int = 8):
             return requests.get(url, headers=_fyers_headers(app_id, token),
                                 timeout=timeout)
         r = _fetch()
-        for _w in (0.4, 0.9):
-            if getattr(r, "status_code", 0) != 429:
-                break
-            try:
-                time.sleep(_w)
-            except Exception:
-                pass
-            r = _fetch()
+        if getattr(r, "status_code", 0) == 429:
+            if quota_guard:
+                _FYERS_429_UNTIL = _tq.time() + 300
+            return {}
         if getattr(r, "status_code", 0) != 200:
             return {}
         body = r.json() or {}
@@ -509,7 +515,8 @@ def _fyers_orderbook_ltp(symbol, contracts, expiry_ymd):
                 pass
         if not want:
             return res
-        body = _fyers_get("/api/v3/orders", app_id, token, timeout=5)
+        body = _fyers_get("/api/v3/orders", app_id, token, timeout=5,
+                          quota_guard=False)
         rows = ((body or {}).get("data") or {}).get("orderBook") or []
         for row in (rows if isinstance(rows, list) else []):
             if not isinstance(row, dict):
