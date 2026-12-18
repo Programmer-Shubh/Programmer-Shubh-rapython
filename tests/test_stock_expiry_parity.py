@@ -63,10 +63,13 @@ def test_stock_symbol_never_weekly_format():
 
 
 def test_stock_explicit_nifty_weekly_date_snaps_to_monthly():
+    # Date-agnostic: purana hardcoded 2026-11-24 ab past ho gaya - resolver
+    # nearest FUTURE monthly ("2-day roll") return karta hai.
     got = CP.resolve_expiry_hint("DIVISLAB", "2026-11-03")
-    assert got == "2026-11-24", got          # last Tuesday of Nov 2026
     d = datetime.datetime.strptime(got, "%Y-%m-%d").date()
-    assert d.weekday() == 1, got
+    assert d.weekday() == 1, got             # last Tuesday
+    assert d >= datetime.date.today(), got   # nearest future, kabhi past nahi
+    assert d == _last_tuesday(d.year, d.month), got
 
 
 # test_stock_weekly_hint_uses_monthly_not_nifty_list: REMOVED - hardcoded
@@ -118,11 +121,12 @@ def test_fyers_quote_ltp_parses_v3_d_list(monkeypatch):
 
 
 def test_live_limit_crosses_touch_on_ask_bid(monkeypatch):
-    """IOC last attempt (cross=True): BUY=best ask / SELL=best bid. Plan
-    Step-3 ka ulta mapping (SELL=ask) galat tha - wahan kabhi fill nahi hota."""
+    """FIX (18-12): LIMIT = exact FRESH LTP - cross/buffer nahi. Purana
+    cross=ask path LIMIT ko LTP se 15-20% upar bhejta tha."""
     from routes.broker import _broker_limit_price
 
     def _quote(symbol, contracts, expiry_ymd="", fresh=False, sources=None):
+        assert fresh is True, "LIMIT must use a FRESH tick, never the 10s cache"
         if sources is not None:
             for k in contracts:
                 sources[(float(k[0]), str(k[1]).upper())] = "broker-quote"
@@ -137,12 +141,12 @@ def test_live_limit_crosses_touch_on_ask_bid(monkeypatch):
                                           cross=True))
     sell = asyncio.run(_broker_limit_price("DIVISLAB", "CE", 9700, "2026-10-27", "SELL",
                                            cross=True))
-    assert buy == 2.5, buy
-    assert sell == 1.4, sell
-    # depth na mile to buffered price par girna (1x buffer)
+    assert buy == 1.0, buy
+    assert sell == 1.0, sell
+    # depth ya buffer se LIMIT kabhi LTP se upar nahi
     monkeypatch.setattr(CP, "top_of_book", lambda *a, **k: {})
     assert asyncio.run(_broker_limit_price("DIVISLAB", "CE", 9700, "2026-10-27", "BUY",
-                                           cross=True)) == 1.15
+                                           cross=True)) == 1.0
 
 
 def test_top_of_book_caps_junk_quotes(monkeypatch):
@@ -191,7 +195,9 @@ def test_pricer_heals_phantom_expiry_in_existing_rows(monkeypatch):
     monkeypatch.setattr(CP, "_fyers_expiry_list", lambda: [])
     res = CP.get_contract_ltps("BANKNIFTY", [(54700, "CE")], "2026-11-03",
                                fresh=True, sources={})
-    assert seen["expiry"] == "2026-11-24" or seen["expiry"] == "2026-11-23", seen
+    # Nearest future monthly (2-day roll): date-agnostic assertion.
+    assert seen["expiry"] == stock_monthly_expiry("BANKNIFTY", "2026-11-03"), seen
+    assert res[(54700.0, "CE")] == 253.0, res
     assert res == {(54700.0, "CE"): 253.0}, res
 
 
@@ -209,10 +215,27 @@ def test_live_limit_refuses_model_price(monkeypatch):
     assert asyncio.run(_broker_limit_price("DIVISLAB", "CE", 9700, "2026-10-27", "BUY")) is None
 
 
+def test_live_limit_refuses_cached_quote(monkeypatch):
+    """FIX (18-12): 10s cache/stale tick se LIMIT kabhi nahi - paper fresh
+    tick dikhata hai aur live LIMIT usse match hona chahiye."""
+    from routes.broker import _broker_limit_price
+
+    def _cached(symbol, contracts, expiry_ymd="", fresh=False, sources=None):
+        if sources is not None:
+            for k in contracts:
+                sources[(float(k[0]), str(k[1]).upper())] = "cache"
+        return {(float(contracts[0][0]), "CE"): 164.75}
+
+    monkeypatch.setattr(CP, "get_contract_ltps", _cached)
+    assert asyncio.run(_broker_limit_price("NIFTY", "CE", 25650, "2026-12-22", "BUY")) is None
+
+
 def test_live_limit_uses_broker_quote(monkeypatch):
+    """LIMIT = exact fresh broker LTP (paper entry bhi yahi number dikhata hai)."""
     from routes.broker import _broker_limit_price
 
     def _quote(symbol, contracts, expiry_ymd="", fresh=False, sources=None):
+        assert fresh is True, "stale cache se LIMIT nahi banta"
         if sources is not None:
             for k in contracts:
                 sources[(float(k[0]), str(k[1]).upper())] = "broker-quote"
@@ -220,7 +243,6 @@ def test_live_limit_uses_broker_quote(monkeypatch):
 
     monkeypatch.setattr(CP, "get_contract_ltps", _quote)
     px = asyncio.run(_broker_limit_price("DIVISLAB", "CE", 9700, "2026-10-27", "BUY"))
-    # 45.65 + buffer 0.23 -> 45.90 (0.05 tick)
-    assert px == 45.9, px
+    assert px == 45.65, px
     sell = asyncio.run(_broker_limit_price("DIVISLAB", "CE", 9700, "2026-10-27", "SELL"))
-    assert sell == 45.4, sell
+    assert sell == 45.65, sell

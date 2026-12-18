@@ -1902,13 +1902,18 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
     None return (caller MARKET fail-open karta hai). Wajah: stock option
     par quote fail hone se LIMIT Rs 1.65 (model floor Rs 1.5 + buffer) ban
     raha tha jabki asli premium Rs 40+ tha -> broker reject / galat fill."""
+    import logging as _lgb, time as _tb
+    _t_start = _tb.time()
     ltp = 0.0
     src = ""
     try:
         from core.services.contract_pricer import get_contract_ltps
         _srcs = {}
+        # FIX (18-12): fresh=True - 10s price-cache READ skip karo. Purana
+        # fresh=False cached tick se LIMIT banta tha jabki paper/dashboard
+        # fresh tick dikhate the -> LIMIT LTP se 15-20% upar gaya.
         _res = get_contract_ltps(symbol, [(strike, opt)], exp_ymd,
-                                 fresh=False, sources=_srcs)
+                                 fresh=True, sources=_srcs)
         for _v in _res.values():
             ltp = float(_v or 0)
             break
@@ -1917,13 +1922,21 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
             break
     except Exception:
         ltp, src = 0.0, ""
-    if ltp <= 0 or src not in ("broker-quote", "nse-chain", "cache"):
+    # Sirf REAL live tick se LIMIT banta hai. 'cache'/'db-close'/'model'
+    # stale/synthetic ho sakte hain - in par LIMIT nahi (MARKET fail-open).
+    if ltp <= 0 or src not in ("broker-quote", "nse-chain"):
+        _lgb.getLogger(__name__).warning(
+            "LIMIT SKIP %s %s%s %s: no fresh real LTP (src=%s, ltp=%s)" %
+            (symbol, strike, opt, exp_ymd, src, ltp))
         return None
-    # USER RULE (18-12): live LIMIT order price = EXACT contract LTP - koi
-    # buffer nahi, koi cross nahi. Paper trade bhi isi LTP par entry karti
-    # hai (contract_pricer.get_contract_ltps) - isliye dono jagah same price.
-    # Pehle LTP + 0.5% buffer (cap 2) tha -> limit LTP se upar dikhta tha.
-    return max(0.05, _round_tick(ltp))
+    # FIX (18-12): LIMIT = FRESH LTP, tick-rounded. Koi buffer/cross nahi aur
+    # upar ki taraf koi clamp nahi - broker LIMIT kabhi LTP se upar nahi jata.
+    _limit = max(0.05, _round_tick(ltp))
+    _lgb.getLogger(__name__).info(
+        "LIMIT QUOTE %s %s%s %s txn=%s src=%s ltp=%.2f limit=%.2f quote_ms=%d" %
+        (symbol, strike, opt, exp_ymd, txn, src, ltp, _limit,
+         int((_tb.time() - _t_start) * 1000)))
+    return _limit
 
 
 def _angel_direct_ltp(symbol: str, strike: float, opt: str, expiry_ymd: str) -> float:
@@ -2128,6 +2141,10 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
     The price used = the SHARED contract LTP (same pricer the paper trade
     uses), so paper and live of the same contract land on the same price.
     """
+    # FIX (18-12): signal vs broker-send timing + one shared tick source.
+    import datetime as _dtstamp
+    _IST = _dtstamp.timezone(_dtstamp.timedelta(hours=5, minutes=30))
+    _signal_time = _dtstamp.datetime.now(_IST).isoformat(timespec="seconds")
     try:
         from core.models.trade_model import TradeModel
         from core.services.transaction_costs import TransactionCosts
@@ -2453,35 +2470,37 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         # phir isi number se safe LIMIT banate hain - warna LTP aur limit
         # do alag quote calls se aate the aur 429 par limit model price par
         # chala jata tha.
+        # FIX (18-12): LTP = LIMIT = SL/TP reference - EK HI fresh tick se.
+        # Purane code me price_source_detail(fresh=False) cached/stale LTP
+        # deta tha, LIMIT doosre call se, SL/TP teesre tick se -> broker
+        # LIMIT LTP se 15-20% upar aur P&L entry/current se match nahi karta.
         _ltp_price = 0.0
         _ltp_source = "none"
-        # fast=1: price_source_detail() sync Fyers quote hai (diagnose me
-        # 27s) - skip. MARKET order ko LTP ki zarurat nahi.
-        if not fast:
-            try:
-                from core.services.contract_pricer import price_source_detail
-                _det = price_source_detail(symbol, strike, opt, exp_ymd, fresh=False)
-                _ltp_price = float(_det.get("ltp") or 0)
-                _ltp_source = str(_det.get("source") or "none")
-            except Exception:
-                pass
-        # Strategy-compatible LIMIT price (saral rule Ab SAB live brokers -
-        # Fyers bhi - LIMIT-IOC buffered price par order bhejte hain; MARKET
-        # sirf price na milne par fail-open fallback hai).
+        _quote_time = ""
         _limit_px = None
         if not fast:
             try:
-                # Fyers quote API abhi 27s+ lataka hai (diagnose se proof) ->
-                # LIMIT price ka intezaar na karo. 5s cap, warna MARKET
-                # fail-open se order turant broker tak jayega (user rule:
-                # order time par pahunche, thoda slippage se bacha).
+                # Fyers quote slow hai: 5s cap, warna MARKET fail-open.
                 import asyncio as _adl
                 _limit_px = await _adl.wait_for(
                     _broker_limit_price(symbol, opt, strike, exp_ymd, txn),
                     timeout=5.0)
             except Exception:
                 _limit_px = None
+            if _limit_px and float(_limit_px) > 0:
+                # EK HI tick: display LTP aur SL/TP reference = LIMIT price.
+                _ltp_price = float(_limit_px)
+                _ltp_source = "shared-fresh-ltp"
+                try:
+                    _quote_time = _dtstamp.datetime.now(_IST).isoformat(timespec="seconds")
+                except Exception:
+                    pass
         # if fast: _limit_px stays None -> pure MARKET order
+        import logging as _lgv
+        _lgv.getLogger(__name__).info(
+            "PRICE CTX %s %s%s %s signal=%s quote=%s ltp=%s limit=%s src=%s" %
+            (symbol, strike, opt, exp_ymd, _signal_time, _quote_time or "-",
+             _ltp_price, _limit_px or 0, _ltp_source))
         if _limit_px:
             preview["limit_price"] = _limit_px
             if preview.get("broker") == "fyers":
@@ -2666,6 +2685,25 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                         # Quotes chale gaye -> neeche MARKET fail-open
                         _filled = None
                         break
+                    # FIX (18-12): order bhejne se THEEK PEHLE fresh LTP se
+                    # re-check. Preview ke baad tick badla to send-time price
+                    # hi broker ko jayega (kabhi stale/cached price nahi).
+                    _px_i = max(0.05, _round_tick(float(_px_i)))
+                    _send_time = _dtstamp.datetime.now(_IST).isoformat(timespec="seconds")
+                    preview["signal_time"] = _signal_time
+                    preview["quote_time"] = _quote_time or "-"
+                    preview["broker_send_time"] = _send_time
+                    preview["limit_price"] = _px_i
+                    preview["limit_source"] = "fresh-ltp"
+                    if _limit_px and abs(float(_px_i) - float(_limit_px)) > 0.0001:
+                        _lgv.getLogger(__name__).warning(
+                            "LIMIT RECLAMP %s %s%s %s preview=%.2f send=%.2f signal=%s send=%s" %
+                            (symbol, strike, opt, exp_ymd, float(_limit_px), _px_i,
+                             _signal_time, _send_time))
+                    _lgv.getLogger(__name__).info(
+                        "BROKER SEND %s %s%s %s txn=%s LIMIT=%.2f signal=%s quote=%s send=%s" %
+                        (symbol, strike, opt, exp_ymd, txn, _px_i,
+                         _signal_time, _quote_time or "-", _send_time))
                     try:
                         res = await asyncio.wait_for(
                             fy.place_order(preview["symbol"], txn, broker_qty,
@@ -2727,7 +2765,13 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 if _fill_px and _filled:
                     preview["fill_price"] = _fill_px
             if _lp0 <= 0:
-                # LTP/model dono fail (na mili) -> fail-open purana MARKET:
+                # LTP/model dono fail (na mili) ya IOC fill nahi hua ->
+                # fail-open MARKET. MARKET order ka LIMIT nahi hota: purana
+                # preview limit clear karo warna entry galat limit se likhi
+                # jayegi (P&L mismatch).
+                preview["limit_price"] = None
+                preview["limit_source"] = "market-failopen"
+                preview["broker_send_time"] = _dtstamp.datetime.now(_IST).isoformat(timespec="seconds")
                 # order entry ko block karna worse hai. Marked in attempts.
                 try:
                     res = await asyncio.wait_for(
@@ -2843,7 +2887,15 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             adj = _round_tick(_px_src)
         else:
             adj = 0.0
-            if not fast:
+            # FIX (18-12): broker fill na mile to live entry = wahi LIMIT
+            # price jo order me bheja gaya (same fresh tick). Pehle alag
+            # entry_price() call se alag tick/slippage aa jata tha aur paper
+            # vs live P&L match nahi karta tha.
+            _lim_rec = float(preview.get("limit_price") or 0)
+            if _lim_rec > 0:
+                adj = _round_tick(_lim_rec)
+                _price_source = "order-limit-fresh-ltp"
+            if adj <= 0 and not fast:
                 try:
                     from core.services.contract_pricer import entry_price as _shared_entry
                     _adj2, _src2 = _shared_entry(symbol, strike, opt, exp_ymd, side=txn, fresh=True)
@@ -2914,7 +2966,11 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 "price_source": _price_source,
                 "expiry": exp_ymd, "strike": strike, "option_type": opt,
                 "order_type": (preview.get("order_type") or ""),
-                "limit_price": float(preview.get("limit_price") or 0) or None}
+                "limit_price": float(preview.get("limit_price") or 0) or None,
+                "signal_time": _signal_time,
+                "quote_time": preview.get("quote_time") or "",
+                "broker_send_time": preview.get("broker_send_time") or "",
+                "limit_source": preview.get("limit_source") or ""}
         # Dual-mode sync (user rule: Paper + Live dono ON = ek hi signal, EK HI
         # reference price): paper mirror ki ID bhi wapas bhejo UI comparison
         # ke liye - mirror entry price = live adj (same number).
