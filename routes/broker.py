@@ -1919,11 +1919,18 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
             # ho to order-book 'lp' fallback.
             try:
                 import asyncio as _aoq2
-                from core.services.contract_pricer import _fyers_quote_ltp as _fql
-                _keyq = (float(strike), str(opt).upper())
-                _mq = await _aoq2.wait_for(
-                    _aoq2.to_thread(_fql, symbol, exp_ymd, [_keyq]), timeout=10.0)
-                _vq2 = float((_mq or {}).get(_keyq, 0) or 0)
+                from core.services.contract_pricer import (
+                    _fyers_auth as _faq, _fyers_quotes_raw as _fqr,
+                    _fy_quote_rows as _fqrows)
+                from core.services.symbol_resolver import _fyers_symbol as _fsymq
+                _appq, _tokq = _faq()
+                _fsymq_s = _fsymq(symbol, exp_ymd, float(strike), str(opt).upper())
+                # Single quote call (multi-retry helper 10s cap me timeout deta
+                # tha -> MARKET fail-open). /data/quotes pe 200 milta hai.
+                _bodyq = await _aoq2.wait_for(
+                    _aoq2.to_thread(_fqr, _fsymq_s, _appq, _tokq), timeout=10.0)
+                _nodeq = _fqrows(_bodyq).get(_fsymq_s) or {}
+                _vq2 = float(_nodeq.get("lp", 0) or 0)
                 if _vq2 > 0:
                     ltp, src = _vq2, "fyers-quote"
             except Exception:
