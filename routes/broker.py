@@ -1879,6 +1879,9 @@ async def _fyers_available_margin(max_age: float = _MARGIN_TTL):
     return val
 
 
+_LIMIT_DIAG = {}
+
+
 async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str, txn: str,
                               buffer_mult: float = 1.0, cross: bool = False,
                               quick: bool = False):
@@ -1922,6 +1925,10 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
                 _pk = (f"{str(symbol).upper()}_{float(strike)}_"
                        f"{str(opt).upper()[:2]}_{str(exp_ymd or '')[:10]}")
                 _hit = _PRICE_CACHE.get(_pk)
+                _LIMIT_DIAG.update({
+                    "pk": _pk, "hit": bool(_hit),
+                    "age": (round(_tb.time() - float(_hit[0]), 1) if _hit else None),
+                    "keys": [k for k in _PRICE_CACHE if "83400" in str(k)][:4]})
                 if _hit and (_tb.time() - float(_hit[0])) < _PRICE_TTL:
                     _cv = float(_hit[1] or 0)
                     if _cv > 0:
@@ -2576,6 +2583,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             "PRICE CTX %s %s%s %s signal=%s quote=%s ltp=%s limit=%s src=%s" %
             (symbol, strike, opt, exp_ymd, _signal_time, _quote_time or "-",
              _ltp_price, _limit_px or 0, _ltp_source))
+        preview["limit_diag"] = dict(_LIMIT_DIAG)  # TEMP debug - hataunga
         if _limit_px:
             preview["limit_price"] = _limit_px
             if preview.get("broker") == "fyers":
