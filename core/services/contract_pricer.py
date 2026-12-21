@@ -437,16 +437,12 @@ def _fyers_get(path: str, app_id: str, token: str, timeout: int = 8,
                 try:
                     _b429 = r.json() or {}
                     _m429 = str(_b429.get("message") or "")
-                    # Fyers daily quota (-360 / "5,000 requests/day") = aaj
-                    # kisi bhi wait se theek nahi hoga. Agle midnight IST tak
-                    # quote/chain calls band - dobara 429 burst nahi.
+                    # Fyers daily quota (-360 / "5,000 requests/day") ho ya
+                    # Cloudflare 1015 - dono par 5 min breaker. Poore din ke
+                    # liye latch nahi: process zinda rahe to 5 min baad dobara
+                    # try karke quota/ WAF recovery pakad leta hai.
                     if int(_b429.get("code") or 0) == -360 or "5,000" in _m429:
-                        import datetime as _dtq
-                        _istq = _dtq.timezone(_dtq.timedelta(hours=5, minutes=30))
-                        _nowq = _dtq.datetime.now(_istq)
-                        _midq = (_nowq + _dtq.timedelta(days=1)).replace(
-                            hour=0, minute=0, second=0, microsecond=0)
-                        _until = _midq.timestamp()
+                        _until = _tq.time() + 300
                 except Exception:
                     pass
                 _FYERS_429_UNTIL = _until
