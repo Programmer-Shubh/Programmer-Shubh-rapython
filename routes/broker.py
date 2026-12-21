@@ -1996,7 +1996,7 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
     # paper-cache = 10s TTL wala real quote tick jo paper/chain dikha rahe
     # hain (fast_limit me yahi LIMIT ka source hai - exact parity).
     if ltp <= 0 or src not in ("broker-quote", "nse-chain", "order-book",
-                               "paper-cache"):
+                               "paper-cache", "fyers-ws"):
         _lgb.getLogger(__name__).warning(
             "LIMIT SKIP %s %s%s %s: no fresh real LTP (src=%s, ltp=%s)" %
             (symbol, strike, opt, exp_ymd, src, ltp))

@@ -26,6 +26,51 @@ _TOKEN_CACHE = {}   # key -> (ts, value); 6h
 _TOKEN_TTL = 6 * 3600
 _PRICE_CACHE = {}   # key -> (ts, ltp); 10s
 _PRICE_TTL = 10
+# Fyers Data Socket (WebSocket) se aaye REAL LTP - REST quote 429 se free.
+_WS_LTP = {}        # fyers_symbol -> (ts, ltp)
+_WS_SYMBOL_MAP = {}  # fyers_symbol -> {(strike, OPT): expiry_ymd}
+_WS_TTL = 30       # 30s se purana WS tick stale maana jayega
+
+
+def record_ws_ltp(fyers_symbol: str, ltp: float, ts=None):
+    """WebSocket tick ko shared price cache me likho (paper + live ek hi tick)."""
+    import time as _t
+    try:
+        if not fyers_symbol or float(ltp or 0) <= 0:
+            return
+        _ts = float(ts or _t.time())
+        _fs = str(fyers_symbol)
+        _WS_LTP[_fs] = (_ts, float(ltp))
+        import re as _re
+        _m = _re.match(r"^[^:]+:([A-Z]+)", _fs)
+        _sym = _m.group(1) if _m else ""
+        for _key, _exp in (_WS_SYMBOL_MAP.get(_fs) or {}).items():
+            _pk = f"{_sym}_{_key[0]}_{_key[1]}_{str(_exp)[:10]}"
+            _PRICE_CACHE[_pk] = (_ts, float(ltp))
+    except Exception:
+        pass
+
+
+def ws_ltp_for(symbol: str, contracts, expiry_ymd="") -> dict:
+    """{(strike, OPT): ltp} jo WS se fresh aaya ho (network call nahi)."""
+    import time as _t
+    out = {}
+    try:
+        from core.services.symbol_resolver import _fyers_symbol as _fs
+        now = _t.time()
+        for key in (contracts or []):
+            fs = _fs(symbol, expiry_ymd, float(key[0]), str(key[1]).upper())
+            hit = _WS_LTP.get(fs)
+            if hit and (now - float(hit[0])) < _WS_TTL and float(hit[1]) > 0:
+                out[(float(key[0]), str(key[1]).upper())] = float(hit[1])
+    except Exception:
+        pass
+    return out
+
+
+def ws_subscribable_symbols() -> list:
+    """Chain ne jin contracts ko price kiya hai - unhe WS me subscribe karo."""
+    return list(_WS_SYMBOL_MAP.keys())[:100]
 
 _ANGEL_BASE = "https://apiconnect.angelone.in"
 
@@ -957,12 +1002,30 @@ def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=Non
             continue
     if not norm:
         return {}
-    # Fresh price cache first (10s) - skipped when fresh=True
+    # WS (Fyers Data Socket) me ye contracts register karo taaki aane wale
+    # ticks unki LTP ban jayein (REST quote quota se free).
+    try:
+        from core.services.symbol_resolver import _fyers_symbol as _fsreg
+        for key in norm:
+            _fs = _fsreg(sym, str(expiry_ymd or "")[:10], key[0], key[1])
+            _WS_SYMBOL_MAP.setdefault(_fs, {})[key] = str(expiry_ymd or "")[:10]
+        if len(_WS_SYMBOL_MAP) > 300:
+            _WS_SYMBOL_MAP.clear()
+    except Exception:
+        pass
+    # Fresh price cache first (10s) - skipped when fresh=True.
+    # WS tick sabse pehle (fresh=True par bhi) - real broker LTP, 429 se free.
     out = {}
     missing = []
     now = time.time()
+    _wsmap = ws_ltp_for(sym, norm, expiry_ymd)
     for key in norm:
         pk = f"{sym}_{key[0]}_{key[1]}_{str(expiry_ymd or '')[:10]}"
+        if key in _wsmap and float(_wsmap[key]) > 0:
+            out[key] = float(_wsmap[key])
+            if sources is not None:
+                sources[key] = "fyers-ws"
+            continue
         hit = None if fresh else _PRICE_CACHE.get(pk)
         if hit and now - hit[0] < _PRICE_TTL:
             out[key] = hit[1]

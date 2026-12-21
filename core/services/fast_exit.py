@@ -620,6 +620,13 @@ def _on_message(message):
             v = _node_ltp(m)
             if v <= 0:
                 continue
+            # Har WS tick -> shared price cache (paper entry + live LIMIT ek hi
+            # real tick par; REST quote 429 se independent).
+            try:
+                from core.services.contract_pricer import record_ws_ltp
+                record_ws_ltp(sym, float(v))
+            except Exception:
+                pass
             _WS["ticks"] = int(_WS.get("ticks") or 0) + 1
             _WS["last_tick"] = _ist_now_str()
             # Underlying index WS tick -> dashboard/WS spot cache. Ye REAL
@@ -753,6 +760,13 @@ def _reconcile_subscriptions():
     _LAST_RECONCILE = now
     want = set(_refresh_symbol_map(force=True).keys())
     want.update(_ws_index_symbols().keys())
+    # Option chain ke strikes bhi subscribe karo (real LTP WS se, REST 429 se
+    # free). Standard Data Socket limit = 100 symbols.
+    try:
+        from core.services.contract_pricer import ws_subscribable_symbols
+        want.update(ws_subscribable_symbols()[:100])
+    except Exception:
+        pass
     if not _WS.get("connected") or _WS_SOCKET is None:
         return
     have = set(_WS.get("subscribed") or [])
