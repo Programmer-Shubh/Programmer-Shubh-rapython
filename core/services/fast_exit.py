@@ -751,6 +751,23 @@ def _ws_on_error(err):
     _WS["last_error"] = str(err)[:160]
 
 
+def subscribe_now(symbols):
+    """Chain page ke strikes ko TURANT subscribe karo (throttle bypass)."""
+    if not _WS.get("connected") or _WS_SOCKET is None:
+        return False
+    try:
+        want = set(_WS.get("subscribed") or [])
+        add = [str(s) for s in (symbols or []) if str(s) and str(s) not in want]
+        if add:
+            _WS_SOCKET.subscribe(symbols=add[:100], data_type="SymbolUpdate")
+            want.update(add[:100])
+            _WS["subscribed"] = sorted(want)
+        return True
+    except Exception as e:
+        _WS["last_error"] = f"subscribe_now: {e}"[:160]
+        return False
+
+
 def _reconcile_subscriptions():
     """Naye khule contract subscribe, band ho gaye unsubscribe (throttled)."""
     global _LAST_RECONCILE

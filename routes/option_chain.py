@@ -250,6 +250,11 @@ def get_chain(symbol: str, date: str, expiry: str):
     return {"symbol": symbol, "date": date, "expiry": expiry, "spot": spot, "atm": atm, "rows": rows}
 
 
+# Chain page ab WS-only: koi slow NSE/Fyers REST tier nahi (500/timeout hatane
+# ke liye). Price source = Fyers Data Socket ticks (shared cache).
+CHAIN_WS_ONLY = True
+
+
 @router.get("/live/{symbol}")
 def get_live_chain(symbol: str, expiry: str = ""):
     live = LiveMarketData()
@@ -259,6 +264,16 @@ def get_live_chain(symbol: str, expiry: str = ""):
         req_expiry = ""
 
     def _chain_spot(_s):
+        # WS spot (fast_exit likhata hai) sabse pehle - zero network.
+        try:
+            from core.services.live_market_data import _LIVE_CACHE as _LC
+            _e = _LC.get(_s) or {}
+            if str(_e.get("source") or "") == "fyers_ws":
+                _v = float(_e.get("data", {}).get("spot") or 0)
+                if _v > 0:
+                    return _v
+        except Exception:
+            pass
         # Cloud par spot sources 30-60s latakte hain -> chain endpoint timeout.
         # 3s cap: na mile to DB spot (fast).
         import concurrent.futures as _cf
@@ -288,7 +303,7 @@ def get_live_chain(symbol: str, expiry: str = ""):
     _step = get_strike_step(sym) or 50
     try:
         from core.services.nse_client import is_cloud as _is_cloud, nse_fetch_option_chain_v3
-        if not _is_cloud():
+        if (not CHAIN_WS_ONLY) and (not _is_cloud()):
             nse = nse_fetch_option_chain_v3(sym, timeout=6)
             if nse and nse.get("rows"):
                 _atm = nse.get("atm") or 0
@@ -308,7 +323,7 @@ def get_live_chain(symbol: str, expiry: str = ""):
     # routes through egress proxy when configured). Fast + real NSE LTPs.
     try:
         from core.services.nse_client import is_cloud as _is_cloud2
-        if _is_cloud2():
+        if (not CHAIN_WS_ONLY) and _is_cloud2():
             from core.services.free_data import fetch_nse_option_chain as _fnc
             _chain = _fnc(sym) or {}  # {expiry: {strike: {CE,PE}}}
             if _chain:
@@ -420,7 +435,18 @@ def get_live_chain(symbol: str, expiry: str = ""):
         try:
             from core.services.contract_pricer import get_contract_ltps
             contracts = [(s, "CE") for s in all_strikes] + [(s, "PE") for s in all_strikes]
-            px = get_contract_ltps(sym, contracts, expiry_use, sources=_pxsrc)
+            px = get_contract_ltps(sym, contracts, expiry_use, sources=_pxsrc,
+                                   ws_only=CHAIN_WS_ONLY)
+            if CHAIN_WS_ONLY:
+                # In dikh rahe strikes ko turant WS me subscribe karo (reconcile
+                # throttle ka intezaar nahi) - agli tick se prices aa jayenge.
+                try:
+                    from core.services.fast_exit import subscribe_now
+                    from core.services.symbol_resolver import _fyers_symbol as _fs
+                    subscribe_now([_fs(sym, expiry_use, float(s), o)
+                                   for s in all_strikes for o in ("CE", "PE")][:100])
+                except Exception:
+                    pass
         except Exception:
             px = {}
         # LAST RESORT (18-12): Fyers quote limit (429) / NSE block ki wajah se
@@ -512,6 +538,20 @@ def ltp_diag(symbol: str = "NIFTY", strike: float = 0.0, opt: str = "CE", expiry
     import time as _t
     out = {"symbol": symbol, "strike": strike, "opt": opt, "expiry": expiry, "tiers": {}}
     sym = symbol.upper()
+    if CHAIN_WS_ONLY:
+        from core.services.contract_pricer import (
+            ws_ltp_for, get_contract_ltps as _gcp)
+        _t0 = _t.time()
+        out["tiers"]["fyers_ws"] = {
+            "ltp": ws_ltp_for(sym, [(float(strike), opt.upper())], expiry),
+            "sec": round(_t.time()-_t0, 2)}
+        _t1 = _t.time()
+        out["tiers"]["pricer"] = {
+            "ltp": _gcp(sym, [(float(strike), opt.upper())], expiry,
+                        fresh=True, ws_only=True),
+            "sec": round(_t.time()-_t1, 2)}
+        out["total_sec"] = round(_t.time()-_t0, 2)
+        return out
     _t0 = _t.time()
     # Tier: NSE live chain
     try:

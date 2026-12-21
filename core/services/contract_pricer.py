@@ -975,7 +975,8 @@ def _nse_map(symbol):
 
 # ---------------- public API ----------------
 
-def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=None):
+def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=None,
+                      ws_only=False):
     """Batch: contracts=[(strike, OPT)]. Returns {(strike, OPT): ltp} for hits.
     Tier 1 broker-token quotes, Tier 2/3 shared fallback per missing contract.
     fresh=True skips the 10s price-cache READ (open positions always want the
@@ -1033,7 +1034,7 @@ def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=Non
                 sources[key] = "cache"
         else:
             missing.append(key)
-    if missing:
+    if missing and not ws_only:
         live = {}
         _tier = {}          # key -> source tier
         # HARD TIME BUDGET: cloud par chain endpoint ko 12s se zyada hang na
