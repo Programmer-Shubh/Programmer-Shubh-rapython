@@ -420,6 +420,18 @@ def _fyers_get(path: str, app_id: str, token: str, timeout: int = 8,
                                 timeout=timeout)
         r = _fetch()
         if getattr(r, "status_code", 0) == 429:
+            # Egress proxy (snipy free) 429 deta hai to DIRECT Fyers try karo -
+            # warna pricer model fallback par chala jata hai aur paper price
+            # broker LTP se alag dikhta hai (user report 21-Dec). quote-debug
+            # direct requests.get se isi LTP ko successfully padhta hai.
+            try:
+                _rd = requests.get(url, headers=_fyers_headers(app_id, token),
+                                   timeout=timeout)
+                if getattr(_rd, "status_code", 0) == 200:
+                    r = _rd
+            except Exception:
+                pass
+        if getattr(r, "status_code", 0) == 429:
             if quota_guard:
                 _until = _tq.time() + 300
                 try:
