@@ -980,17 +980,21 @@ def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=Non
         # contract land on the SAME price.
         try:
             _need = [k for k in missing if k not in live]
+            # QUOTE PEHLE (21-Dec fix): chain endpoint 4 paths try karta hai
+            # aur 12s budget kharch ho jata hai - quote tier skip ho kar
+            # paper model price par chala jata tha. Seedha quote (1 call)
+            # pehle, rehte contracts ke liye chain baad me.
             if _need and not _over():
-                _fc = _fyers_chain_ltp(sym, expiry_ymd, _need)
+                _fq = _fyers_quote_ltp(sym, expiry_ymd, _need)
+                for _k, _v in _fq.items():
+                    live[_k] = _v
+                    _tier[_k] = "broker-quote"
+            _need2 = [k for k in _need if k not in live]
+            if _need2 and not _over():
+                _fc = _fyers_chain_ltp(sym, expiry_ymd, _need2)
                 for _k, _v in _fc.items():
                     live[_k] = _v
                     _tier[_k] = "broker-quote"
-                _need2 = [k for k in _need if k not in live]
-                if _need2 and not _over():
-                    _fq = _fyers_quote_ltp(sym, expiry_ymd, _need2)
-                    for _k, _v in _fq.items():
-                        live[_k] = _v
-                        _tier[_k] = "broker-quote"
         except Exception:
             pass
         # Tier 1c: NSE live option chain (index options) - real LTP bina
