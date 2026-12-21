@@ -259,17 +259,25 @@ def get_live_chain(symbol: str, expiry: str = ""):
         req_expiry = ""
 
     def _chain_spot(_s):
-        # get_live_spot pehle (SENSEX 14s vs get_spot_price 33s) - chain
-        # endpoint 60s edge timeout me na jaye.
+        # Cloud par spot sources 30-60s latakte hain -> chain endpoint timeout.
+        # 3s cap: na mile to DB spot (fast).
+        import concurrent.futures as _cf
+        for _fn in (lambda: (live.get_live_spot(_s) or {}).get("spot"),
+                    lambda: live.get_spot_price(_s)):
+            _ex = _cf.ThreadPoolExecutor(max_workers=1)
+            try:
+                _v = float(_ex.submit(_fn).result(timeout=3.0) or 0)
+                if _v > 0:
+                    return _v
+            except Exception:
+                pass
+            finally:
+                _ex.shutdown(wait=False, cancel_futures=True)
         try:
-            _d = live.get_live_spot(_s) or {}
-            _v = float(_d.get("spot") or 0)
-            if _v > 0:
-                return _v
-        except Exception:
-            pass
-        try:
-            return float(live.get_spot_price(_s) or 0)
+            _r = bhav.db.fetch_one(
+                "SELECT close_price FROM bhavcopy_data WHERE symbol=? AND option_type IS NULL "
+                "ORDER BY trade_date DESC LIMIT 1", [_s])
+            return float((_r or {}).get("close_price") or 0)
         except Exception:
             return 0.0
 
