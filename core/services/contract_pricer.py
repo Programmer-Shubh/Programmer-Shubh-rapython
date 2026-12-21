@@ -529,8 +529,27 @@ def _fyers_orderbook_ltp(symbol, contracts, expiry_ymd):
                 pass
         if not want:
             return res
-        body = _fyers_get("/api/v3/orders", app_id, token, timeout=5,
-                          quota_guard=False)
+        # Sync _fyers_get egress-proxy se 429 ho jata hai; ASYNC Fyers client
+        # (jo /api/broker/orders bhi use karta hai) reliably order book padhta
+        # hai - wahi LTP Fyers UI dikhata hai. Sync + async dono contexts ke
+        # liye safe runner.
+        import asyncio as _ao
+        from routes.broker import _fyers_client as _fc
+        import concurrent.futures as _cf
+
+        async def _getob():
+            return await _ao.wait_for(
+                _fc(_broker_cfg("fyers") or {}).get_order_book(), timeout=6.0)
+
+        def _runob():
+            return _ao.run(_getob())
+
+        try:
+            _ao.get_running_loop()
+            with _cf.ThreadPoolExecutor(max_workers=1) as _ex:
+                body = _ex.submit(_runob).result(timeout=8.0)
+        except RuntimeError:
+            body = _runob()
         rows = ((body or {}).get("data") or {}).get("orderBook") or []
         for row in (rows if isinstance(rows, list) else []):
             if not isinstance(row, dict):
@@ -997,6 +1016,18 @@ def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=Non
                     _tier[_k] = "broker-quote"
         except Exception:
             pass
+        # Tier 1b-FAST: Fyers order-book LTP ('lp') - quote API 429 par bhi
+        # real tick milta hai (Fyers UI wala). Purana 1d bahut der me chalta
+        # tha (12s budget khatam) -> paper stale/model price par aa jata tha.
+        try:
+            _need_ob = [k for k in missing if k not in live]
+            if _need_ob and not _over():
+                _obm = _fyers_orderbook_ltp(sym, _need_ob, expiry_ymd)
+                for _k, _v in _obm.items():
+                    live[_k] = float(_v)
+                    _tier[_k] = "order-book"
+        except Exception:
+            pass
         # Tier 1c: NSE live option chain (index options) - real LTP bina
         # kisi broker data-subscription ke. FAST PATH: NSE chain ek hi baar
         # fetch karo (poora chain map) aur sab contracts usse price karo —
@@ -1025,18 +1056,6 @@ def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=Non
                 for _k, _v in _ab.items():
                     live[_k] = _v
                     _tier[_k] = "broker-quote"
-        except Exception:
-            pass
-        # Tier 1d: Fyers ORDER BOOK LTP ('lp') - quote API 429 par bhi real
-        # tick milta hai (wahi LTP jo Fyers UI dikhata hai). LIMIT isi par
-        # banta hai -> broker ki 10% price-protection band se bachao.
-        try:
-            still = [k for k in missing if k not in live]
-            if still and not _over():
-                _ob = _fyers_orderbook_ltp(sym, still, expiry_ymd)
-                for _k, _v in _ob.items():
-                    live[_k] = float(_v)
-                    _tier[_k] = "order-book"
         except Exception:
             pass
         for key in missing:
