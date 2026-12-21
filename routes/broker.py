@@ -1913,28 +1913,41 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
     src = ""
     try:
         if quick:
-            # fast_limit: LIMIT = FRESH quote LTP (wahi jo Fyers UI LTP
-            # column dikhata hai). Paper entry bhi isi quote tier se aati
-            # hai (pricer me quote pehle) - dono ek hi tick par. Quote fail
-            # ho to order-book 'lp' fallback.
+            # fast_limit: paper/chain jo LTP dikhate hain wahi _PRICE_CACHE
+            # me hota hai (10s TTL). Usi tick ko LIMIT banao -> EXACT parity
+            # aur koi network call nahi (fresh quote 10-12s me timeout deta
+            # tha -> MARKET fail-open). Cache miss par direct quote fallback.
             try:
-                import asyncio as _aoq2
-                from core.services.contract_pricer import (
-                    _fyers_auth as _faq, _fyers_quotes_raw as _fqr,
-                    _fy_quote_rows as _fqrows)
-                from core.services.symbol_resolver import _fyers_symbol as _fsymq
-                _appq, _tokq = _faq()
-                _fsymq_s = _fsymq(symbol, exp_ymd, float(strike), str(opt).upper())
-                # Single quote call (multi-retry helper 10s cap me timeout deta
-                # tha -> MARKET fail-open). /data/quotes pe 200 milta hai.
-                _bodyq = await _aoq2.wait_for(
-                    _aoq2.to_thread(_fqr, _fsymq_s, _appq, _tokq), timeout=10.0)
-                _nodeq = _fqrows(_bodyq).get(_fsymq_s) or {}
-                _vq2 = float(_nodeq.get("lp", 0) or 0)
-                if _vq2 > 0:
-                    ltp, src = _vq2, "fyers-quote"
+                from core.services.contract_pricer import _PRICE_CACHE, _PRICE_TTL
+                _pk = (f"{str(symbol).upper()}_{float(strike)}_"
+                       f"{str(opt).upper()[:2]}_{str(exp_ymd or '')[:10]}")
+                _hit = _PRICE_CACHE.get(_pk)
+                if _hit and (_tb.time() - float(_hit[0])) < _PRICE_TTL:
+                    _cv = float(_hit[1] or 0)
+                    if _cv > 0:
+                        ltp, src = _cv, "paper-cache"
             except Exception:
                 pass
+            if ltp <= 0:
+                # Cache miss: single direct Fyers quote (paper bhi yahi
+                # source use karti hai).
+                try:
+                    import asyncio as _aoq2
+                    from core.services.contract_pricer import (
+                        _fyers_auth as _faq, _fyers_quotes_raw as _fqr,
+                        _fy_quote_rows as _fqrows)
+                    from core.services.symbol_resolver import _fyers_symbol as _fsymq
+                    _appq, _tokq = _faq()
+                    _fsymq_s = _fsymq(symbol, exp_ymd, float(strike), str(opt).upper())
+                    # Single quote call (/data/quotes pe 200 milta hai).
+                    _bodyq = await _aoq2.wait_for(
+                        _aoq2.to_thread(_fqr, _fsymq_s, _appq, _tokq), timeout=10.0)
+                    _nodeq = _fqrows(_bodyq).get(_fsymq_s) or {}
+                    _vq2 = float(_nodeq.get("lp", 0) or 0)
+                    if _vq2 > 0:
+                        ltp, src = _vq2, "fyers-quote"
+                except Exception:
+                    pass
             if ltp <= 0:
                 # Quote unavailable: order-book LTP fallback (alag endpoint).
                 try:
