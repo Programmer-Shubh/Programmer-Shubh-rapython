@@ -2578,6 +2578,23 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             "PRICE CTX %s %s%s %s signal=%s quote=%s ltp=%s limit=%s src=%s" %
             (symbol, strike, opt, exp_ymd, _signal_time, _quote_time or "-",
              _ltp_price, _limit_px or 0, _ltp_source))
+        # PARITY (user rule): saved strategy ki open PAPER trade ka entry
+        # price hi broker LIMIT - paper aur live EXACT same number dikhaye.
+        # (Tick aage-peeche gaya to bhi dono ek hi price par rehte hain.)
+        if _limit_px and int(req.strategy_id or 0):
+            try:
+                _pr = _latest_paper_entry(int(req.strategy_id), symbol, opt)
+                if _pr and float(_pr.get("entry_price") or 0) > 0:
+                    _ps = float(_pr.get("strike") or 0)
+                    _pe = str(_pr.get("expiry") or "")
+                    if (abs(_ps - float(strike)) < 0.001 and
+                            (not _pe or _pe[:10] == str(exp_ymd or "")[:10])):
+                        _limit_px = _round_tick(float(_pr["entry_price"]))
+                        _ltp_price = _limit_px
+                        _ltp_source = "paper-entry-parity"
+                        preview["paper_entry_price"] = _limit_px
+            except Exception:
+                pass
         if _limit_px:
             preview["limit_price"] = _limit_px
             if preview.get("broker") == "fyers":
