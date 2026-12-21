@@ -1913,34 +1913,46 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
     src = ""
     try:
         if quick:
-            # fast_limit: sirf Fyers order-book 'lp' - slow quote/NSE tiers
-            # skip, warna 40s+ lag kar Render edge timeout (502) deta tha.
-            # Sync pricer quote API 429 se block hota hai; yahin ASYNC Fyers
-            # client use karte hain jo order book reliably padhta hai (usse
-            # hi /api/broker/orders kaam karta hai).
+            # fast_limit: LIMIT = FRESH quote LTP (wahi jo Fyers UI LTP
+            # column dikhata hai). Paper entry bhi isi quote tier se aati
+            # hai (pricer me quote pehle) - dono ek hi tick par. Quote fail
+            # ho to order-book 'lp' fallback.
             try:
-                import asyncio as _aoq
-                from core.services.symbol_resolver import _fyers_symbol as _fsq
-                _want = _fsq(symbol, exp_ymd, float(strike), str(opt).upper())
-                _fyq = _fyers_client(_get_config("fyers") or {})
-                _obq = await _aoq.wait_for(_fyq.get_order_book(), timeout=6.0)
-                _rowsq = ((_obq or {}).get("data") or {}).get("orderBook") or []
-                for _rq in (_rowsq if isinstance(_rowsq, list) else []):
-                    if str(_rq.get("symbol") or "") != _want:
-                        continue
-                    for _fq in ("lp", "ltp", "lastPrice"):
-                        try:
-                            _vq = float(_rq.get(_fq, 0) or 0)
-                        except Exception:
-                            _vq = 0
-                        if _vq > 0:
-                            ltp = _vq
-                            src = "order-book"
-                            break
-                    if ltp > 0:
-                        break
+                import asyncio as _aoq2
+                from core.services.contract_pricer import _fyers_quote_ltp as _fql
+                _keyq = (float(strike), str(opt).upper())
+                _mq = await _aoq2.wait_for(
+                    _aoq2.to_thread(_fql, symbol, exp_ymd, [_keyq]), timeout=6.0)
+                _vq2 = float((_mq or {}).get(_keyq, 0) or 0)
+                if _vq2 > 0:
+                    ltp, src = _vq2, "fyers-quote"
             except Exception:
-                ltp, src = 0.0, ""
+                pass
+            if ltp <= 0:
+                # Quote unavailable: order-book LTP fallback (alag endpoint).
+                try:
+                    import asyncio as _aoq
+                    from core.services.symbol_resolver import _fyers_symbol as _fsq
+                    _want = _fsq(symbol, exp_ymd, float(strike), str(opt).upper())
+                    _fyq = _fyers_client(_get_config("fyers") or {})
+                    _obq = await _aoq.wait_for(_fyq.get_order_book(), timeout=6.0)
+                    _rowsq = ((_obq or {}).get("data") or {}).get("orderBook") or []
+                    for _rq in (_rowsq if isinstance(_rowsq, list) else []):
+                        if str(_rq.get("symbol") or "") != _want:
+                            continue
+                        for _fq in ("lp", "ltp", "lastPrice"):
+                            try:
+                                _vq = float(_rq.get(_fq, 0) or 0)
+                            except Exception:
+                                _vq = 0
+                            if _vq > 0:
+                                ltp = _vq
+                                src = "order-book"
+                                break
+                        if ltp > 0:
+                            break
+                except Exception:
+                    ltp, src = 0.0, ""
         else:
             from core.services.contract_pricer import get_contract_ltps
             _srcs = {}
