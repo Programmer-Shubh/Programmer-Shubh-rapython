@@ -388,7 +388,7 @@ def _fyers_expiry_list() -> list:
 _FYERS_429_UNTIL = 0.0   # quota breaker: 429 ke baad 5 min tak quote/chain skip
 
 
-def _fyers_get(path: str, app_id: str, token: str, timeout: int = 8,
+def _fyers_get(path: str, app_id: str, token: str, timeout: int = 3,
                quota_guard: bool = True):
     """GET on Fyers v3 host. Returns parsed json dict or {}.
 
@@ -463,10 +463,7 @@ def _fyers_chain_ltp(symbol, expiry_ymd, contracts):
         exp = _fyers_expiry_param(expiry_ymd)
         body = {}
         for _p in (f"/api/v3/options-chain?symbol={under}&strikecount=100&expiry={exp}",
-                   f"/data/options-chain?symbol={under}&strikecount=100&expiry={exp}",
-                   f"/api/v3/options-chain?symbol={under}&strikecount=100",
-                   f"/data/options-chain?symbol={under}&strikecount=100"):
-            # some deployments answer the chain without an expiry filter
+                   f"/data/options-chain?symbol={under}&strikecount=100&expiry={exp}"):
             body = _fyers_get(_p, app_id, token)
             if body:
                 break
@@ -588,11 +585,9 @@ def _fyers_quotes_raw(symbols_csv: str, app_id: str = "", token: str = ""):
         app_id, token = _fyers_auth()
     if not app_id or not token:
         return {}
-    for _base in _FYERS_QUOTE_BASES:
-        body = _fyers_get(_base + symbols_csv, app_id, token)
-        if body:
-            return body
-    return {}
+    # Pehla path (/data/quotes) hi sahi jawab deta hai; baaki 404/429 hain -
+    # unhe try karne se chain 60s+ latak jati thi.
+    return _fyers_get(_FYERS_QUOTE_BASES[0] + symbols_csv, app_id, token)
 
 
 def _fy_quote_rows(body):
