@@ -1922,7 +1922,7 @@ async def _broker_limit_price(symbol: str, opt: str, strike: float, exp_ymd: str
                 from core.services.contract_pricer import _fyers_quote_ltp as _fql
                 _keyq = (float(strike), str(opt).upper())
                 _mq = await _aoq2.wait_for(
-                    _aoq2.to_thread(_fql, symbol, exp_ymd, [_keyq]), timeout=6.0)
+                    _aoq2.to_thread(_fql, symbol, exp_ymd, [_keyq]), timeout=10.0)
                 _vq2 = float((_mq or {}).get(_keyq, 0) or 0)
                 if _vq2 > 0:
                     ltp, src = _vq2, "fyers-quote"
@@ -2730,16 +2730,23 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 # timeout. Ek hi buffered attempt: fill na ho to MARKET
                 # fail-open (neeche) - order time par broker tak jayega.
                 for _mult, _cross in ((1.0, False),):
-                    try:
-                        # Render 60s edge timeout se bachao: send-time quote
-                        # bhi 5s se zyada wait nahi karta (preview ki tarah).
-                        _px_i = await asyncio.wait_for(
-                            _broker_limit_price(symbol, opt, strike, exp_ymd, txn,
-                                                buffer_mult=_mult, cross=_cross,
-                                                quick=bool(getattr(req, "fast_limit", False))),
-                            timeout=5.0)
-                    except Exception:
-                        _px_i = None
+                    if (getattr(req, "fast_limit", False) and _limit_px
+                            and float(_limit_px) > 0):
+                        # EK HI tick: preview LTP = paper price = broker LIMIT.
+                        # Doosri quote call na karo (6s cap me timeout ho jata
+                        # tha aur MARKET fail-open chal jata tha).
+                        _px_i = float(_limit_px)
+                    else:
+                        try:
+                            # Render 60s edge timeout se bachao: send-time quote
+                            # bhi 5s se zyada wait nahi karta (preview ki tarah).
+                            _px_i = await asyncio.wait_for(
+                                _broker_limit_price(symbol, opt, strike, exp_ymd, txn,
+                                                    buffer_mult=_mult, cross=_cross,
+                                                    quick=bool(getattr(req, "fast_limit", False))),
+                                timeout=5.0)
+                        except Exception:
+                            _px_i = None
                     if not _px_i or float(_px_i) <= 0:
                         _unfilled_note = "safe limit price fresh nahi mila"
                         # Quotes chale gaye -> neeche MARKET fail-open
