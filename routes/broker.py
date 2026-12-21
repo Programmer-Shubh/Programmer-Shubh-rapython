@@ -2536,7 +2536,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 _limit_px = await _adl.wait_for(
                     _broker_limit_price(symbol, opt, strike, exp_ymd, txn,
                                         quick=bool(getattr(req, "fast_limit", False))),
-                    timeout=5.0)
+                    timeout=12.0 if getattr(req, "fast_limit", False) else 5.0)
             except Exception:
                 _limit_px = None
             if _limit_px and float(_limit_px) > 0:
