@@ -2581,7 +2581,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         # PARITY (user rule): saved strategy ki open PAPER trade ka entry
         # price hi broker LIMIT - paper aur live EXACT same number dikhaye.
         # (Tick aage-peeche gaya to bhi dono ek hi price par rehte hain.)
-        if _limit_px and int(req.strategy_id or 0):
+        if int(req.strategy_id or 0):
             try:
                 _pr = _latest_paper_entry(int(req.strategy_id), symbol, opt)
                 if _pr and float(_pr.get("entry_price") or 0) > 0:
