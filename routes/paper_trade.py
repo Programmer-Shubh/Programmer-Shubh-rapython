@@ -585,9 +585,23 @@ def close_trade(req: CloseTradeRequest):
     # Live na mile to allow (can't verify). Band 50% hai taaki tez market
     # me legit close na ruke.
     try:
-        _live = trade_model.get_option_premium(
-            _row.get("symbol"), _row.get("option_type"),
-            _row.get("strike_price"), _row.get("expiry_date"))
+        # Exit fast hona chahiye (user: Exit button click par trade nahi band
+        # hoti thi). Purana sync quote call 429 par 128s latakta tha -> browser
+        # timeout -> "exit nahi hua". 2s cap: quote na mile to guard skip
+        # (purana behavior: live na mile to allow).
+        _live = None
+        import concurrent.futures as _cf
+        _ex = _cf.ThreadPoolExecutor(max_workers=1)
+        try:
+            _f = _ex.submit(
+                trade_model.get_option_premium,
+                _row.get("symbol"), _row.get("option_type"),
+                _row.get("strike_price"), _row.get("expiry_date"))
+            _live = _f.result(timeout=2.0)
+        except Exception:
+            _live = None
+        finally:
+            _ex.shutdown(wait=False, cancel_futures=True)
         if _live and float(_live) > 0 and req.exit_price > 0:
             _dev = abs(float(req.exit_price) - float(_live)) / float(_live)
             if _dev > 0.50:
