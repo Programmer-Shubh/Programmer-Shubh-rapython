@@ -546,8 +546,11 @@ def _fyers_orderbook_ltp(symbol, contracts, expiry_ymd):
 
         try:
             _ao.get_running_loop()
-            with _cf.ThreadPoolExecutor(max_workers=1) as _ex:
+            _ex = _cf.ThreadPoolExecutor(max_workers=1)
+            try:
                 body = _ex.submit(_runob).result(timeout=8.0)
+            finally:
+                _ex.shutdown(wait=False, cancel_futures=True)
         except RuntimeError:
             body = _runob()
         rows = ((body or {}).get("data") or {}).get("orderBook") or []
@@ -980,21 +983,9 @@ def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=Non
         # skip aur model fallback se turant chain return. (Pehle 4× network
         # tiers × retries = 60s+ → option chain timeout.)
         _budget_start = time.time()
-        _BUDGET_S = 12.0
+        _BUDGET_S = 30.0   # 12s me order-book tier skip ho jata tha -> stale tick
         def _over():
             return (time.time() - _budget_start) > _BUDGET_S
-        # Tier FAST (sabse pehle): Fyers order-book LTP ('lp') - quote API
-        # 429 par bhi real tick milta hai (wahi jo Fyers UI LTP column me
-        # dikhta hai). Pehle ye bahut der me chalta tha aur 12s budget khatam
-        # ho jata tha -> paper stale tick (193 vs real 178) dikhata tha.
-        try:
-            if missing and not _over():
-                _obm = _fyers_orderbook_ltp(sym, list(missing), expiry_ymd)
-                for _k, _v in _obm.items():
-                    live[_k] = float(_v)
-                    _tier[_k] = "order-book"
-        except Exception:
-            pass
         # Tier 0: NSE chain map, ONLY when its expiry == requested expiry
         # (a weekly LTP must never price a monthly contract).
         try:
@@ -1026,6 +1017,16 @@ def get_contract_ltps(symbol, contracts, expiry_ymd="", fresh=False, sources=Non
                 for _k, _v in _fc.items():
                     live[_k] = _v
                     _tier[_k] = "broker-quote"
+        except Exception:
+            pass
+        # Tier 1b-FAST: Fyers order-book LTP - quote 429 par bhi real tick.
+        try:
+            _need_ob = [k for k in missing if k not in live]
+            if _need_ob and not _over():
+                _obm = _fyers_orderbook_ltp(sym, _need_ob, expiry_ymd)
+                for _k, _v in _obm.items():
+                    live[_k] = float(_v)
+                    _tier[_k] = "order-book"
         except Exception:
             pass
         # Tier 1c: NSE live option chain (index options) - real LTP bina
