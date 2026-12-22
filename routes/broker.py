@@ -2729,7 +2729,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                     "LIVE REJECT type=timeout mode=LIVE %s %s%s fetched_ltp=%.2f limit=%.2f",
                     symbol, strike, opt, _px_i, _px_i)
                 return {"error": "Fyers order request timeout (20s) - broker/WAF slow; order book check karo, duplicate risk se auto-retry nahi",
-                        "preview": preview, "execution_mode": "LIVE",
+                        "preview": preview, "execution_mode": "LIVE", "order_type": "LIMIT", "limit_price": _px_i,
                         "rejection_type": "timeout", "rejection_price": _px_i,
                         "fetched_ltp": _px_i, "requested_ltp": _requested_ltp,
                         "ltp_source": _ltp_source}
@@ -2741,7 +2741,8 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                     _rtype, symbol, strike, opt, _px_i, _px_i, _rerr[:250])
                 _out = {"error": f"Fyers rejected order ({_rtype}): {_rerr}",
                         "preview": preview, "broker_response": res.get("data", {}),
-                        "execution_mode": "LIVE", "rejection_type": _rtype,
+                        "execution_mode": "LIVE", "order_type": "LIMIT", "limit_price": _px_i,
+                        "rejection_type": _rtype,
                         "rejection_price": _px_i, "fetched_ltp": _px_i,
                         "requested_ltp": _requested_ltp, "ltp_source": _ltp_source}
                 if _rtype == "margin":
@@ -2769,7 +2770,8 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 _out = {"error": (f"Fyers order FAILED/REJECTED ({_rtype}): {_rsn}. "
                                   "Open position record NAHI hua (broker verify fail)."),
                         "preview": preview, "broker_response": _row or {},
-                        "execution_mode": "LIVE", "rejection_type": _rtype,
+                        "execution_mode": "LIVE", "order_type": "LIMIT", "limit_price": _px_i,
+                        "rejection_type": _rtype,
                         "rejection_price": _px_i, "fetched_ltp": _px_i,
                         "requested_ltp": _requested_ltp, "ltp_source": _ltp_source}
                 if _rtype == "margin":
