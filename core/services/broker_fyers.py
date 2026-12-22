@@ -471,10 +471,12 @@ class FyersV3:
           order rejection ka ASLI reason turant dikhe."""
         fy_order_type_map = {
             "LIMIT": 1,
-            # Fyers web UI ka "LTP" order type = API type 2 (Market Order with
-            # Market Price Protection). limitPrice = fresh LTP diya jata hai
-            # taaki MPP cap bhi wahi LTP rahe (10% protection band na lage).
-            "LTP": 2,
+            # Fyers Web ka "LTP" order = Limit @ current LTP. API v3 me alag
+            # LTP code nahi: type 2 (Market MPP) ko limitPrice>0 bhejne par
+            # Fyers "limitPrice does not match: 0" reject karta hai, aur
+            # limitPrice=0 par MPP ~10% protection band lagti hai. Isliye
+            # "LTP" -> type 1 (Limit) + exact fresh LTP (tie highest parity).
+            "LTP": 1,
             "MARKET": 2,
             "SL": 3,
             "SL-M": 4,

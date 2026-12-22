@@ -72,6 +72,17 @@ def test_payload_limit_and_sell(monkeypatch):
     assert p["limitPrice"] == 189.5
 
 
+def test_payload_ltp_order_uses_limit_at_exact_ltp(monkeypatch):
+    """'LTP' execution = Fyers type 1 (Limit) + exact tick-rounded LTP;
+    type 2 (Market MPP) rejects non-zero limitPrice ('does not match: 0')."""
+    fy, cap = _mock_fy(monkeypatch)
+    import asyncio
+    asyncio.run(fy.place_order("NSE:NIFTY26DEC25250CE", "BUY", 65, "LTP", price=280.53))
+    p = cap["data"]
+    assert p["type"] == 1
+    assert p["limitPrice"] == 280.55
+
+
 def test_payload_includes_broker_side_tpsl(monkeypatch):
     fy, cap = _mock_fy(monkeypatch)
     import asyncio
