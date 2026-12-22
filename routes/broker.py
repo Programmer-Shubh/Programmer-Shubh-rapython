@@ -2469,6 +2469,43 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         exp_ymd = _res.get("expiry_used", "")
         _refs = _res.get("refs", {})
         _tt = str(req.trade_type or "intraday").lower()
+        # ---- PRE-FLIGHT margin check (REAL MONEY, Fyers) ----
+        if not req.dry_run and broker == "fyers" and not _quick:
+            try:
+                _am = await asyncio.wait_for(_fyers_available_margin(), timeout=4.0)
+                if _am is not None and float(_am) <= 0:
+                    return {"error": ("Fyers account me available margin 0 hai - order broker tak "
+                                       "bheja hi nahi (broker par reject hota). Fyers app/portal me "
+                                       "funds deposit karo + F&O segment active karo, phir Live ON "
+                                       "dobara dabao."),
+                            "available_margin": float(_am), "margin_shortfall": True}
+            except Exception:
+                pass
+        if broker == "fyers":
+            preview = {"broker": "fyers", "symbol": _refs.get("symbol", ""), "underlying": symbol,
+                       "strike": strike, "expiry": exp_ymd, "side": txn,
+                       "lots": lots, "lot_size": lot, "quantity": broker_qty,
+                       "order_type": "MARKET", "product": "INTRADAY",
+                       "source": _res.get("source", "")}
+        elif broker in ("angel", "bigul"):
+            preview = {"broker": broker, "symbol": _refs.get("tradingsymbol", ""),
+                       "symboltoken": _refs.get("symboltoken", ""), "underlying": symbol,
+                       "strike": strike, "expiry": exp_ymd, "side": txn,
+                       "lots": lots, "lot_size": lot, "quantity": broker_qty,
+                       "order_type": "MARKET",
+                       "product": "MARGIN" if _tt == "positional" else "INTRADAY",
+                       "source": _res.get("source", "")}
+        elif broker == "shoonya":
+            _slot = int(_refs.get("lot_size") or 0) or lot
+            preview = {"broker": "shoonya", "symbol": _refs.get("tsym", ""),
+                       "token": _refs.get("token", ""), "underlying": symbol,
+                       "strike": strike, "expiry": exp_ymd, "side": txn,
+                       "lots": lots, "lot_size": _slot, "quantity": lots * _slot,
+                       "order_type": "MKT",
+                       "product": "M" if _tt == "positional" else "I",
+                       "source": _res.get("source", "")}
+            broker_qty = lots * _slot
+            lot = _slot
         # ---- ONE FRESH LTP AUTHORITY for PAPER + LIVE (no cache/model) ----
         from core.services.execution_price import (
             FreshPrice, signal_ltp, classify_rejection)
