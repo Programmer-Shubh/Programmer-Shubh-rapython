@@ -2543,6 +2543,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             preview["quote_time"] = _quote_time
             preview["signal_time"] = _signal_time
             preview["execution_mode"] = "LIVE"
+            preview["execution_style"] = "LTP (Limit @ exact fresh LTP)"
         if _limit_px:
             # User rule: broker me ORDER TYPE = MARKET (LTP execution). Fresh
             # LTP execution reference + paper/sl-tp reference hai, LIMIT price
@@ -2865,6 +2866,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 "broker_send_time": preview.get("broker_send_time") or "",
                 "limit_source": preview.get("limit_source") or "",
                 "execution_mode": "LIVE",
+                "execution_style": "LTP (Limit @ exact fresh LTP)",
                 "requested_ltp": _requested_ltp,
                 "fetched_ltp": float(preview.get("fetched_ltp") or 0) or None,
                 "actual_fill_price": float(preview.get("fill_price") or 0) or None,
