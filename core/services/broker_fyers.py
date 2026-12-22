@@ -471,6 +471,10 @@ class FyersV3:
           order rejection ka ASLI reason turant dikhe."""
         fy_order_type_map = {
             "LIMIT": 1,
+            # Fyers web UI ka "LTP" order type = API type 2 (Market Order with
+            # Market Price Protection). limitPrice = fresh LTP diya jata hai
+            # taaki MPP cap bhi wahi LTP rahe (10% protection band na lage).
+            "LTP": 2,
             "MARKET": 2,
             "SL": 3,
             "SL-M": 4,
@@ -494,15 +498,16 @@ class FyersV3:
             _tp = float(take_profit or 0)
         except Exception:
             _tp = 0.0
-        if _ot == "LIMIT" and _px <= 0:
-            return {"success": False, "data": {}, "error": "LIMIT order ke liye price>0 chahiye (market-order bhejo ya price do)"}
+        if _ot in ("LIMIT", "LTP") and _px <= 0:
+            return {"success": False, "data": {},
+                    "error": f"{_ot} order ke liye fresh LTP > 0 chahiye (stale/cached price par order nahi)"}
         payload = {
             "symbol": symbol,
             "qty": qty_i,
             "type": int(fy_order_type_map.get(_ot, 2)),
             "side": 1 if _txn == "BUY" else -1,
             "productType": "INTRADAY",
-            "limitPrice": _px if _ot == "LIMIT" else 0,
+            "limitPrice": _px if _ot in ("LIMIT", "LTP") else 0,
             "stopPrice": 0,
             "validity": str(validity or "DAY").upper(),
             "stopLoss": self._round_tick(_sl) if _sl > 0 else 0,

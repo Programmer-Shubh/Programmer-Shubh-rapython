@@ -148,7 +148,7 @@ def execute(legs: List[Dict], symbol: str, mode: str = "PAPER", sl: float = 1500
                         _sl_off = 0.0
                         _tp_off = 0.0
                 _tpsl_holder.append((_sl_off, _tp_off))
-                return await fy.place_order(fy_sym, _txn_l, qty, order_type="LIMIT",
+                return await fy.place_order(fy_sym, _txn_l, qty, order_type="LTP",
                                             price=_lp, validity="IOC",
                                             stop_loss=_sl_off, take_profit=_tp_off)
 
@@ -162,7 +162,7 @@ def execute(legs: List[Dict], symbol: str, mode: str = "PAPER", sl: float = 1500
             return {"mode": "LIVE", "execution_mode": "LIVE", "broker": "fyers",
                     "symbol": fy_sym, "fetched_ltp": (_fp0.ltp if _fp0 else 0),
                     "ltp_source": (_fp0.source if _fp0 else "none"),
-                    "order_type": "LIMIT", "limit_price": (_fp0.ltp if _fp0 else 0),
+                    "order_type": "LTP", "limit_price": (_fp0.ltp if _fp0 else 0),
                     "order_id": (res.get("data") or {}).get("order_id", ""),
                     "tpsl_attached": bool(_so > 0 or _to > 0),
                     "stop_loss_offset": _so, "take_profit_offset": _to}

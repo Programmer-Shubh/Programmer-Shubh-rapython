@@ -2544,13 +2544,12 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             preview["signal_time"] = _signal_time
             preview["execution_mode"] = "LIVE"
         if _limit_px:
-            preview["limit_price"] = _limit_px
-            if preview.get("broker") == "fyers":
-                preview["order_type"] = "LIMIT-IOC"
-            else:
-                for _b in ("angel", "bigul"):
-                    if preview.get("broker") == _b:
-                        preview["order_type"] = "LIMIT"
+            # User rule: broker me ORDER TYPE = MARKET (LTP execution). Fresh
+            # LTP execution reference + paper/sl-tp reference hai, LIMIT price
+            # broker ko nahi bhejte (Fyers type 2 = MARKET).
+            preview["execution_ltp"] = _limit_px
+            preview["limit_price"] = None
+            preview["order_type"] = "MARKET"
         if _ltp_price <= 0 and _limit_px:
             _ltp_price = float(_limit_px)
             _ltp_source = "limit-price"
@@ -2710,17 +2709,17 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             preview["quote_time"] = _quote_time or "-"
             preview["broker_send_time"] = _send_time
             preview["limit_price"] = _px_i
-            preview["order_type"] = "LIMIT"
+            preview["order_type"] = "LTP"
             preview["limit_source"] = _ltp_source
             preview["execution_mode"] = "LIVE"
             _lgv.getLogger(__name__).info(
-                "BROKER SEND mode=LIVE %s %s%s %s txn=%s order_type=LIMIT fetched_ltp=%.2f src=%s limit=%.2f signal=%s quote=%s send=%s",
+                "BROKER SEND mode=LIVE %s %s%s %s txn=%s order_type=LTP fetched_ltp=%.2f src=%s limit=%.2f signal=%s quote=%s send=%s",
                 symbol, strike, opt, exp_ymd, txn, _px_i, _ltp_source, _px_i,
                 _signal_time, _quote_time or "-", _send_time)
             try:
                 res = await asyncio.wait_for(
                     fy.place_order(preview["symbol"], txn, broker_qty,
-                                   order_type="LIMIT", price=_px_i, validity="IOC",
+                                   order_type="LTP", price=_px_i, validity="IOC",
                                    stop_loss=_tpsl_sl_off,
                                    take_profit=_tpsl_tp_off),
                     timeout=20.0)
@@ -2729,7 +2728,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                     "LIVE REJECT type=timeout mode=LIVE %s %s%s fetched_ltp=%.2f limit=%.2f",
                     symbol, strike, opt, _px_i, _px_i)
                 return {"error": "Fyers order request timeout (20s) - broker/WAF slow; order book check karo, duplicate risk se auto-retry nahi",
-                        "preview": preview, "execution_mode": "LIVE", "order_type": "LIMIT", "limit_price": _px_i,
+                        "preview": preview, "execution_mode": "LIVE", "order_type": "LTP", "limit_price": _px_i,
                         "rejection_type": "timeout", "rejection_price": _px_i,
                         "fetched_ltp": _px_i, "requested_ltp": _requested_ltp,
                         "ltp_source": _ltp_source}
@@ -2741,7 +2740,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                     _rtype, symbol, strike, opt, _px_i, _px_i, _rerr[:250])
                 _out = {"error": f"Fyers rejected order ({_rtype}): {_rerr}",
                         "preview": preview, "broker_response": res.get("data", {}),
-                        "execution_mode": "LIVE", "order_type": "LIMIT", "limit_price": _px_i,
+                        "execution_mode": "LIVE", "order_type": "LTP", "limit_price": _px_i,
                         "rejection_type": _rtype,
                         "rejection_price": _px_i, "fetched_ltp": _px_i,
                         "requested_ltp": _requested_ltp, "ltp_source": _ltp_source}
@@ -2753,7 +2752,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             _tpsl_native = bool((_tpsl_sl_off > 0 or _tpsl_tp_off > 0) and order_id)
             broker_ref = preview["symbol"]
             _order_attempts.append({"order_id": order_id, "limit_price": _px_i,
-                                    "order_type": "LIMIT", "fetched_ltp": _px_i,
+                                    "order_type": "LTP", "fetched_ltp": _px_i,
                                     "ltp_source": _ltp_source, "validity": "IOC"})
             await _fy_persist()
             if _quick:
@@ -2770,7 +2769,7 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 _out = {"error": (f"Fyers order FAILED/REJECTED ({_rtype}): {_rsn}. "
                                   "Open position record NAHI hua (broker verify fail)."),
                         "preview": preview, "broker_response": _row or {},
-                        "execution_mode": "LIVE", "order_type": "LIMIT", "limit_price": _px_i,
+                        "execution_mode": "LIVE", "order_type": "LTP", "limit_price": _px_i,
                         "rejection_type": _rtype,
                         "rejection_price": _px_i, "fetched_ltp": _px_i,
                         "requested_ltp": _requested_ltp, "ltp_source": _ltp_source}

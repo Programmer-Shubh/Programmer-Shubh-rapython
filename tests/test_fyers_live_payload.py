@@ -162,7 +162,7 @@ def test_execution_engine_live_attaches_broker_tpsl_offsets(monkeypatch):
     out = ee.execute(legs, "NIFTY", mode="FYERS", sl=1950, tp=2600,
                      sl_unit="rs", tp_unit="rs")
     assert out.get("order_id") == "O999", out
-    assert cap["order_type"] == "LIMIT" and cap["validity"] == "IOC"
+    assert cap["order_type"] == "LTP" and cap["validity"] == "IOC"
     assert cap["stop_loss"] == 30.0 and cap["take_profit"] == 40.0
     assert out["tpsl_attached"] is True
 
