@@ -72,6 +72,7 @@ _WS_BASE = {}              # index symbol -> (baseline_price, day_ymd)
 _SYM_MAP = {}              # fyers symbol -> trade id
 _SYM_MAP_TS = 0.0
 _LAST_RECONCILE = 0.0
+_LAST_REST_FALLBACK = 0.0   # WS miss par REST max 1x / 10s (quota bachao)
 _WS_BACKOFF = 5.0
 
 
@@ -490,7 +491,35 @@ def check_once():
                 pairs.append((int(t.get("id") or 0), fs))
     except Exception:
         pairs = []
-    quotes = _batch_quotes(pairs)
+    # QUOTA FIX (22-Dec): WS connected ho to har 0.75s Fyers REST quote mat
+    # maango (4800 req/hour = 5000/day 10 min me khatam). WS ticks se price
+    # lo; koi symbol miss ho to hi REST, aur wo bhi max 1 baar / 10s.
+    import time as _tqws
+    global _LAST_REST_FALLBACK
+    quotes = {}
+    need_rest = []
+    try:
+        from core.services.contract_pricer import _WS_LTP as _WLT
+        for tid, fs in pairs:
+            hit = _WLT.get(fs)
+            if hit and (_tqws.time() - float(hit[0])) < 10.0 and float(hit[1]) > 0:
+                quotes[tid] = float(hit[1])
+            else:
+                need_rest.append((tid, fs))
+    except Exception:
+        need_rest = list(pairs)
+    if need_rest:
+        _now_r = _tqws.time()
+        if (_now_r - float(_LAST_REST_FALLBACK or 0)) >= 10.0:
+            _LAST_REST_FALLBACK = _now_r
+            try:
+                quotes.update(_batch_quotes(need_rest) or {})
+            except Exception:
+                pass
+            try:
+                subscribe_now([fs for _, fs in need_rest])
+            except Exception:
+                pass
     for t in trades:
         tid = int(t.get("id") or 0)
         if not tid:

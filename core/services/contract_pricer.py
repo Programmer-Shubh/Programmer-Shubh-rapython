@@ -444,9 +444,10 @@ def _fyers_get(path: str, app_id: str, token: str, timeout: int = 3,
     quota_guard=False sirf order-book LTP ke liye (alag endpoint, LIMIT ka
     source)."""
     import time as _tq
-    # NOTE: purana 429 breaker quote tier ko poora din block kar deta tha
-    # (paper model price par chala jata tha). Ab blocker nahi - 8s->30s poll
-    # aur 429 retries hataye gaye hain, isliye seedha direct retry kaafi hai.
+    # 429 breaker (5 min): WS primary price source hai, isliye REST quote par
+    # short latch safe hai aur 5000/day quota ko burst se bachata hai.
+    if quota_guard and _tq.time() < _FYERS_429_UNTIL:
+        return {}
     try:
         import requests
         url = f"https://api-t1.fyers.in{path}"
@@ -478,9 +479,10 @@ def _fyers_get(path: str, app_id: str, token: str, timeout: int = 3,
             except Exception:
                 pass
         if getattr(r, "status_code", 0) == 429:
-            # Direct bhi 429 = genuinely rate-limited. Koi latch nahi: agli
-            # call dobara try karegi (30s poll + koi extra retry nahi).
-            _FYERS_429_UNTIL = _tq.time() + 5
+            # Direct bhi 429 = quota/WAF. 5 min tak REST quote/chain band;
+            # WS ticks aur signal-ltp parity chalte rahenge.
+            if quota_guard:
+                _FYERS_429_UNTIL = _tq.time() + 300
             return {}
         if getattr(r, "status_code", 0) != 200:
             return {}
