@@ -142,10 +142,14 @@ def _mock_execution(monkeypatch, ref_price):
     import core.services.broker_fyers as bf
     monkeypatch.setattr(bf, "FyersV3", _FakeFY)
 
-    async def _fake_blp(*a, **k):
-        return ref_price
+    import core.services.execution_price as ep
 
-    monkeypatch.setattr(rb, "_broker_limit_price", _fake_blp)
+    def _fake_fresh(*a, **k):
+        if ref_price and ref_price > 0:
+            return ep.FreshPrice(ref_price, "fyers_ws", 0, "NIFTY", 26000, "CE", "2026-12-15")
+        return None
+
+    monkeypatch.setattr(ep, "resolve_fresh_ltp", _fake_fresh)
     return ee, captured
 
 
@@ -163,18 +167,16 @@ def test_execution_engine_live_attaches_broker_tpsl_offsets(monkeypatch):
     assert out["tpsl_attached"] is True
 
 
-def test_execution_engine_live_no_ref_sends_zero_tpsl(monkeypatch):
-    """Ref price na mile (MARKET fail-open) to offsets 0 - galat distance
-    kabhi nahi bheja jata; attached flag False rehta hai."""
+def test_execution_engine_live_no_fresh_ltp_aborts(monkeypatch):
+    """Fresh LTP na mile to LIVE order ABORT - stale/MARKET fail-open nahi."""
     ee, cap = _mock_execution(monkeypatch, 0.0)
     legs = [{"option_type": "CE", "transaction": "BUY", "lots": 1,
              "strike": 26000, "expiry": "2026-12-15"}]
     out = ee.execute(legs, "NIFTY", mode="FYERS", sl=1950, tp=2600,
                      sl_unit="rs", tp_unit="rs")
-    assert out.get("order_id") == "O999", out
-    assert cap["order_type"] == "MARKET"
-    assert cap["stop_loss"] == 0 and cap["take_profit"] == 0
-    assert out["tpsl_attached"] is False
+    assert out.get("order_id") is None, out
+    assert out.get("rejection_type") == "rate_limit"
+    assert out.get("execution_mode") == "LIVE"
 
 
 def test_payload_rejects_bad_qty_and_limit_zero_price(monkeypatch):

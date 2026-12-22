@@ -483,7 +483,9 @@ class FyersV3:
             return {"success": False, "data": {}, "error": f"Invalid qty: {qty_i} (< 1)"}
         _ot = str(order_type or "MARKET").upper()
         _txn = str(transaction_type or "BUY").upper()
-        _px = float(price or 0)
+        # Exchange tick-size rounding (₹0.05) - fresh LTP ko exact tick par
+        # bhejo, koi buffer / absolute SL-TP level nahi.
+        _px = round(round(float(price or 0) / 0.05) * 0.05, 2)
         try:
             _sl = float(stop_loss or 0)
         except Exception:
@@ -514,6 +516,8 @@ class FyersV3:
         # na ho to legType mat bhejo (purana payload bilkul same).
         if _sl > 0 or _tp > 0:
             payload["legType"] = 1
+        logger.info("EXEC LIVE mode=LIVE order_type=%s limitPrice=%.2f symbol=%s qty=%s",
+                    _ot, _px, symbol, qty_i)
         logger.info("Fyers place_order payload: %s", json.dumps(payload))
         try:
             result = await self._request("POST", "/api/v3/orders/sync", data=payload)
@@ -530,9 +534,16 @@ class FyersV3:
             # Poora broker response log (code/message jaise -300, margin,
             # invalid symbol) - rejection ka real reason yahan dikhega.
             _body = result.get("data") or {}
+            try:
+                from core.services.execution_price import classify_rejection
+                _rtype = classify_rejection(result.get("error") or _body)
+            except Exception:
+                _rtype = "other"
+            result["rejection_type"] = _rtype
+            result["rejection_price"] = _px
             logger.error(
-                "Fyers ORDER REJECTED %s %s qty=%s: status_msg=%r | code=%s | body=%s",
-                _txn, symbol, qty_i,
+                "LIVE REJECT type=%s mode=LIVE order_type=%s limitPrice=%.2f %s %s qty=%s: status_msg=%r | code=%s | body=%s",
+                _rtype, _ot, _px, _txn, symbol, qty_i,
                 str(result.get("error") or "")[:300],
                 _body.get("code"), json.dumps(_body)[:500],
             )

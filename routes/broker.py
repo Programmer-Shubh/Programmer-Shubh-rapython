@@ -164,6 +164,9 @@ class LiveOrderRequest(BaseModel):
     # (Fyers expiry list / min-premium quote / margin preflight) skip - taaki
     # order Render ke 60s edge timeout ke andar broker tak pahunche.
     fast_limit: bool = False
+    # Single fresh LTP fetched by the strategy signal executor (PAPER + LIVE
+    # dono ek hi tick par). 0 = route khud fresh LTP fetch karega.
+    execution_ltp: float = 0.0
 
 
 class LiveToggleRequest(BaseModel):
@@ -2466,135 +2469,43 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         exp_ymd = _res.get("expiry_used", "")
         _refs = _res.get("refs", {})
         _tt = str(req.trade_type or "intraday").lower()
-        # ---- FAST MODE: use local model_premium (0.1s) instead of 27s+ Fyers quote ----
-        if fast:
-            from utils.helpers import model_premium
-            _ref_px = float(model_premium(strike, strike, 0.3, opt, symbol) or 0)
-            _ltp_price = _ref_px
-            _ltp_source = "model-premium"
-            _limit_px = None  # skip LIMIT-IOC in fast mode -> pure MARKET
-            # SL/TP offsets from model premium (mirror non-fast pattern exactly)
-            _tpsl_sl = 0.0
-            _tpsl_tp = 0.0
-            _tpsl_sl_off = 0.0
-            _tpsl_tp_off = 0.0
-            _tpsl_native = False
-            try:
-                from utils.helpers import sltp_premium_level as _sltp_level
-                if _ref_px > 0:
-                    _tpsl_sl = float(_sltp_level(
-                        _ref_px, float(req.stop_loss or 0), lots, lot, txn, True,
-                        unit=req.sl_unit or "pt") or 0)
-                    _tpsl_tp = float(_sltp_level(
-                        _ref_px, float(req.take_profit or 0), lots, lot, txn, False,
-                        unit=req.tp_unit or "pt") or 0)
-                    if txn == "BUY" and _tpsl_sl >= _ref_px: _tpsl_sl = 0.0
-                    if txn == "BUY" and _tpsl_tp <= _ref_px: _tpsl_tp = 0.0
-                    if txn == "SELL" and _tpsl_sl <= _ref_px: _tpsl_sl = 0.0
-                    if txn == "SELL" and _tpsl_tp >= _ref_px: _tpsl_tp = 0.0
-                    _tpsl_sl_off, _tpsl_tp_off = _tpsl_offsets(
-                        _ref_px, _tpsl_sl, _tpsl_tp, txn)
-                    _tpsl_native = bool(_tpsl_sl_off > 0 or _tpsl_tp_off > 0)
-            except Exception:
-                pass
+        # ---- ONE FRESH LTP AUTHORITY for PAPER + LIVE (no cache/model) ----
+        from core.services.execution_price import (
+            FreshPrice, signal_ltp, classify_rejection)
+        _fresh = None
+        if float(getattr(req, "execution_ltp", 0) or 0) > 0:
+            _fresh = FreshPrice(float(req.execution_ltp), "signal-ltp",
+                                _dtstamp.datetime.now(_IST).timestamp(),
+                                symbol, strike, opt, exp_ymd)
         else:
-            _ltp_price = 0.0
-            _ltp_source = "none"
-            _limit_px = None
-        # ---- PRE-FLIGHT margin check (REAL MONEY, Fyers) ----
-        # Available margin 0 hai to order broker tak bhejna hi nahi - warna
-        # har signal par ek REJECTED order (aaj 12 orders aise hi gaye).
-        if not req.dry_run and broker == "fyers" and not _quick:
-            try:
-                _am = await asyncio.wait_for(_fyers_available_margin(), timeout=4.0)
-                if _am is not None and float(_am) <= 0:
-                    return {"error": ("Fyers account me available margin 0 hai - order broker tak "
-                                       "bheja hi nahi (broker par reject hota). Fyers app/portal me "
-                                       "funds deposit karo + F&O segment active karo, phir Live ON "
-                                       "dobara dabao."),
-                            "available_margin": float(_am), "margin_shortfall": True}
-            except Exception:
-                pass
-        if broker == "fyers":
-            preview = {"broker": "fyers", "symbol": _refs.get("symbol", ""), "underlying": symbol,
-                       "strike": strike, "expiry": exp_ymd, "side": txn,
-                       "lots": lots, "lot_size": lot, "quantity": broker_qty,
-                       "order_type": "MARKET", "product": "INTRADAY",
-                       "source": _res.get("source", "")}
-        elif broker in ("angel", "bigul"):
-            preview = {"broker": broker, "symbol": _refs.get("tradingsymbol", ""),
-                       "symboltoken": _refs.get("symboltoken", ""), "underlying": symbol,
-                       "strike": strike, "expiry": exp_ymd, "side": txn,
-                       "lots": lots, "lot_size": lot, "quantity": broker_qty,
-                       "order_type": "MARKET",
-                       "product": "MARGIN" if _tt == "positional" else "INTRADAY",
-                       "source": _res.get("source", "")}
-        elif broker == "shoonya":
-            _slot = int(_refs.get("lot_size") or 0) or lot
-            preview = {"broker": "shoonya", "symbol": _refs.get("tsym", ""),
-                       "token": _refs.get("token", ""), "underlying": symbol,
-                       "strike": strike, "expiry": exp_ymd, "side": txn,
-                       "lots": lots, "lot_size": _slot, "quantity": lots * _slot,
-                       "order_type": "MKT",
-                       "product": "M" if _tt == "positional" else "I",
-                       "source": _res.get("source", "")}
-            broker_qty = lots * _slot
-            lot = _slot
-        # ------------------------------------------------ SHARED LTP FIRST
-        # The SHARED LTP (contract_pricer) is the single price source for
-        # paper AND live. Pehle yahi nikalte hain (ek hi broker quote call),
-        # phir isi number se safe LIMIT banate hain - warna LTP aur limit
-        # do alag quote calls se aate the aur 429 par limit model price par
-        # chala jata tha.
-        # FIX (18-12): LTP = LIMIT = SL/TP reference - EK HI fresh tick se.
-        # Purane code me price_source_detail(fresh=False) cached/stale LTP
-        # deta tha, LIMIT doosre call se, SL/TP teesre tick se -> broker
-        # LIMIT LTP se 15-20% upar aur P&L entry/current se match nahi karta.
-        _ltp_price = 0.0
-        _ltp_source = "none"
+            _fresh = signal_ltp(symbol, strike, opt, exp_ymd)
         _quote_time = ""
-        _limit_px = None
-        if not fast:
-            try:
-                # Fyers quote slow hai: 5s cap, warna MARKET fail-open.
-                import asyncio as _adl
-                _limit_px = await _adl.wait_for(
-                    _broker_limit_price(symbol, opt, strike, exp_ymd, txn,
-                                        quick=bool(getattr(req, "fast_limit", False))),
-                    timeout=12.0 if getattr(req, "fast_limit", False) else 5.0)
-            except Exception:
-                _limit_px = None
-            if _limit_px and float(_limit_px) > 0:
-                # EK HI tick: display LTP aur SL/TP reference = LIMIT price.
-                _ltp_price = float(_limit_px)
-                _ltp_source = "shared-fresh-ltp"
-                try:
-                    _quote_time = _dtstamp.datetime.now(_IST).isoformat(timespec="seconds")
-                except Exception:
-                    pass
-        # if fast: _limit_px stays None -> pure MARKET order
+        if _fresh and _fresh.ltp > 0:
+            _ltp_price = _fresh.ltp
+            _limit_px = _fresh.ltp
+            _ltp_source = _fresh.source
+            _quote_time = _dtstamp.datetime.now(_IST).isoformat(timespec="seconds")
+        else:
+            _ltp_price, _limit_px, _ltp_source = 0.0, None, "none"
+        _requested_ltp = float(getattr(req, "execution_ltp", 0) or 0) or None
         import logging as _lgv
         _lgv.getLogger(__name__).info(
-            "PRICE CTX %s %s%s %s signal=%s quote=%s ltp=%s limit=%s src=%s" %
-            (symbol, strike, opt, exp_ymd, _signal_time, _quote_time or "-",
-             _ltp_price, _limit_px or 0, _ltp_source))
-        # PARITY (user rule): saved strategy ki open PAPER trade ka entry
-        # price hi broker LIMIT - paper aur live EXACT same number dikhaye.
-        # (Tick aage-peeche gaya to bhi dono ek hi price par rehte hain.)
-        if int(req.strategy_id or 0):
-            try:
-                _pr = _latest_paper_entry(int(req.strategy_id), symbol, opt)
-                if _pr and float(_pr.get("entry_price") or 0) > 0:
-                    _ps = float(_pr.get("strike") or 0)
-                    _pe = str(_pr.get("expiry") or "")
-                    if (abs(_ps - float(strike)) < 0.001 and
-                            (not _pe or _pe[:10] == str(exp_ymd or "")[:10])):
-                        _limit_px = _round_tick(float(_pr["entry_price"]))
-                        _ltp_price = _limit_px
-                        _ltp_source = "paper-entry-parity"
-                        preview["paper_entry_price"] = _limit_px
-            except Exception:
-                pass
+            "EXEC LTP mode=LIVE %s %s%s %s signal=%s quote=%s fetched_ltp=%s src=%s limit=%s",
+            symbol, strike, opt, exp_ymd, _signal_time, _quote_time or "-",
+            _ltp_price, _ltp_source, _limit_px or 0)
+        if not _limit_px and not req.dry_run:
+            return {"error": ("Fresh LTP na mila (Fyers WS/quote unavailable ya 429) - "
+                              "LIVE order ABORT; stale/cached price par order nahi bheja jayega."),
+                    "execution_mode": "LIVE", "ltp_source": "none",
+                    "requested_ltp": _requested_ltp, "fetched_ltp": 0,
+                    "rate_limit": True, "signal_time": _signal_time}
+        if _limit_px:
+            preview["requested_ltp"] = _requested_ltp
+            preview["fetched_ltp"] = _fresh.ltp
+            preview["ltp_source"] = _fresh.source
+            preview["quote_time"] = _quote_time
+            preview["signal_time"] = _signal_time
+            preview["execution_mode"] = "LIVE"
         if _limit_px:
             preview["limit_price"] = _limit_px
             if preview.get("broker") == "fyers":
@@ -2752,223 +2663,82 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             def _fy_is_reject(_st):
                 return str(_st or "").upper() in ("REJECTED", "FAILED")
 
-            _lp0 = float(_limit_px or 0)
-            if _lp0 > 0:
-                # SAFETY GUARD (user rule): safe limit price mila to MARKET
-                # order KABHI nahi. LIMIT-IOC buffered price par -
-                # BUY = LTP + buffer / SELL = LTP - buffer (0.05-tick rounded)
-                # -> latency/OTM-spread spikes par ₹36 vs ₹101 jaisa wild fill
-                # impossible. IOC = resting/partial order ka bhi koi risk nahi.
-                _filled = False
-                _unfilled_note = ""
-                # Retry ladder: LTP+1x buffer -> LTP+2x buffer -> CROSS at
-                # touch (BUY=ask / SELL=bid). Cheap stock options ka spread
-                # bahut wide hota hai (DIVISLAB 9700 CE: bid 1.4 / ask 2.5,
-                # LTP 1.0) - buffered limit wahan kabhi fill nahi hoti, isliye
-                # aakhri attempt touch cross karta hai (market-order jaisa
-                # fill, par LIMIT se price-bound). Plan Step-3 ki taraf se
-                # sahi implementation.
-                # 3 ladder attempts x 5s quote cap = 15s -> Render 60s edge
-                # timeout. Ek hi buffered attempt: fill na ho to MARKET
-                # fail-open (neeche) - order time par broker tak jayega.
-                for _mult, _cross in ((1.0, False),):
-                    if (getattr(req, "fast_limit", False) and _limit_px
-                            and float(_limit_px) > 0):
-                        # EK HI tick: preview LTP = paper price = broker LIMIT.
-                        # Doosri quote call na karo (6s cap me timeout ho jata
-                        # tha aur MARKET fail-open chal jata tha).
-                        _px_i = float(_limit_px)
-                    else:
-                        try:
-                            # Render 60s edge timeout se bachao: send-time quote
-                            # bhi 5s se zyada wait nahi karta (preview ki tarah).
-                            _px_i = await asyncio.wait_for(
-                                _broker_limit_price(symbol, opt, strike, exp_ymd, txn,
-                                                    buffer_mult=_mult, cross=_cross,
-                                                    quick=bool(getattr(req, "fast_limit", False))),
-                                timeout=5.0)
-                        except Exception:
-                            _px_i = None
-                    if not _px_i or float(_px_i) <= 0:
-                        _unfilled_note = "safe limit price fresh nahi mila"
-                        # Quotes chale gaye -> neeche MARKET fail-open
-                        _filled = None
-                        break
-                    # FIX (18-12): order bhejne se THEEK PEHLE fresh LTP se
-                    # re-check. Preview ke baad tick badla to send-time price
-                    # hi broker ko jayega (kabhi stale/cached price nahi).
-                    _px_i = max(0.05, _round_tick(float(_px_i)))
-                    _send_time = _dtstamp.datetime.now(_IST).isoformat(timespec="seconds")
-                    preview["signal_time"] = _signal_time
-                    preview["quote_time"] = _quote_time or "-"
-                    preview["broker_send_time"] = _send_time
-                    preview["limit_price"] = _px_i
-                    preview["limit_source"] = "fresh-ltp"
-                    if _limit_px and abs(float(_px_i) - float(_limit_px)) > 0.0001:
-                        _lgv.getLogger(__name__).warning(
-                            "LIMIT RECLAMP %s %s%s %s preview=%.2f send=%.2f signal=%s send=%s" %
-                            (symbol, strike, opt, exp_ymd, float(_limit_px), _px_i,
-                             _signal_time, _send_time))
-                    _lgv.getLogger(__name__).info(
-                        "BROKER SEND %s %s%s %s txn=%s LIMIT=%.2f signal=%s quote=%s send=%s" %
-                        (symbol, strike, opt, exp_ymd, txn, _px_i,
-                         _signal_time, _quote_time or "-", _send_time))
-                    try:
-                        res = await asyncio.wait_for(
-                            fy.place_order(preview["symbol"], txn, broker_qty,
-                                           order_type="LIMIT",
-                                           price=max(0.05, _round_tick(_px_i)),
-                                           validity="IOC",
-                                           stop_loss=_tpsl_sl_off,
-                                           take_profit=_tpsl_tp_off),
-                            timeout=20.0)
-                    except asyncio.TimeoutError:
-                        return {"error": f"Fyers order request timeout (20s) - broker/WAF slow, retry after some time",
-                                "preview": preview}
-                    if not res.get("success"):
-                        _rerr = str(res.get("error") or res.get("data") or "")
-                        if _is_margin_rejection(_rerr):
-                            _merr = _note_margin_rejection(req.strategy_id, _rerr)
-                            return {"error": _merr, "preview": preview,
-                                    "broker_response": res.get("data", {}),
-                                    "margin_shortfall": True}
-                        return {"error": f"Fyers rejected order: {_rerr}",
-                                "preview": preview, "broker_response": res.get("data", {})}
-                    order_id = str((res.get("data") or {}).get("order_id", ""))
-                    _tpsl_native = bool((_tpsl_sl_off > 0 or _tpsl_tp_off > 0) and order_id)
-                    broker_ref = preview["symbol"]
-                    _order_attempts.append({"order_id": order_id, "limit_price": _round_tick(_px_i),
-                                            "attempt": f"{'cross-touch' if _cross else 'buffer'}x{_mult or 1}",
-                                            "buffer_mult": _mult or 1, "cross": _cross,
-                                            "validity": "IOC"})
-                    await _fy_persist()
-                    if _quick:
-                        # Order broker me gaya - abhi response do (fill verify
-                        # 6s+ aur delay). Position record limit-price se banega,
-                        # asli fill tick/order-book se update ho jayega.
-                        _fill_px, _st, _row = None, "", None
-                    else:
-                        _fill_px, _st, _row = await _fy_fill_verify(order_id)
-                    if _fy_is_reject(_st):
-                        _rsn = str((_row or {}).get("statusMessage") or (_row or {}).get("message")
-                                   or (_row or {}).get("remarks") or _st)
-                        if _is_margin_rejection(_rsn):
-                            _merr = _note_margin_rejection(req.strategy_id, _rsn)
-                            return {"error": _merr, "preview": preview,
-                                    "broker_response": _row or {},
-                                    "margin_shortfall": True}
-                        return {"error": (f"Fyers order FAILED/REJECTED: {_rsn}. "
-                                          f"Open position record NAHI hua (broker verify fail)."),
-                                "preview": preview, "broker_response": _row or {}}
-                    if _fill_px:
-                        _filled = True
-                        break
-                    _unfilled_note = f"IOC fill nahi hua @ {_round_tick(_px_i)}"
-                if _filled is not True and _lp0 > 0:
-                    # PERF+USER RULE (15-12): pehle yahan "fill nahi hua,
-                    # position nahi likhenge" return tha -> order broker me
-                    # tha par app me gayab. Ab MARKET fail-open: order (open
-                    # position) turant likho, asli fill tick/order-book se
-                    # baad me update ho jayega.
-                    _lp0 = 0  # fail-open: neeche MARKET order
-                if _fill_px and _filled:
-                    preview["fill_price"] = _fill_px
-            if _lp0 <= 0:
-                # LTP/model dono fail (na mili) ya IOC fill nahi hua ->
-                # fail-open MARKET. MARKET order ka LIMIT nahi hota: purana
-                # preview limit clear karo warna entry galat limit se likhi
-                # jayegi (P&L mismatch).
-                preview["limit_price"] = None
-                preview["limit_source"] = "market-failopen"
-                preview["broker_send_time"] = _dtstamp.datetime.now(_IST).isoformat(timespec="seconds")
-                # order entry ko block karna worse hai. Marked in attempts.
-                try:
-                    res = await asyncio.wait_for(
-                        fy.place_order(preview["symbol"], txn, broker_qty, order_type="MARKET",
-                                       stop_loss=_tpsl_sl_off, take_profit=_tpsl_tp_off),
-                        timeout=20.0)
-                except asyncio.TimeoutError:
-                    return {"error": f"Fyers order request timeout (20s) - broker/WAF slow, retry after some time",
-                            "preview": preview}
-                if not res.get("success"):
-                    _rerr = str(res.get("error") or res.get("data") or "")
-                    if _is_margin_rejection(_rerr):
-                        _merr = _note_margin_rejection(req.strategy_id, _rerr)
-                        return {"error": _merr, "preview": preview,
-                                "broker_response": res.get("data", {}),
-                                "margin_shortfall": True}
-                    return {"error": f"Fyers rejected order: {_rerr}",
-                            "preview": preview, "broker_response": res.get("data", {})}
-                order_id = str((res.get("data") or {}).get("order_id", ""))
-                broker_ref = preview["symbol"]
-                _order_attempts.append({"order_id": order_id, "order_type": "MARKET"})
-                await _fy_persist()
-                if _quick:
-                    # Order broker me gaya - fill verify 6s+ mat karo,
-                    # response turant do. Asli fill tick se update hoga.
-                    _fill_px, _st, _row = None, "", None
-                else:
-                    _fill_px, _st, _row = await _fy_fill_verify(order_id)
-                if _fy_is_reject(_st):
-                    _rsn = str((_row or {}).get("statusMessage") or (_row or {}).get("message")
-                               or (_row or {}).get("remarks") or _st)
-                    if _is_margin_rejection(_rsn):
-                        _merr = _note_margin_rejection(req.strategy_id, _rsn)
-                        return {"error": _merr, "preview": preview,
-                                "broker_response": _row or {},
-                                "margin_shortfall": True}
-                    return {"error": (f"Fyers order FAILED/REJECTED: {_rsn}. "
-                                      f"Open position record NAHI hua (broker verify fail)."),
-                            "preview": preview, "broker_response": _row or {}}
-                if _fill_px:
-                    preview["fill_price"] = _fill_px
-        elif broker in ("angel", "bigul"):
-            _ac = _get_config(broker) or {}
-            from core.services.broker_angel_live import AngelLive
-            an = AngelLive(api_key=_ac.get("api_key", ""), client_code=_ac.get("client_code", ""),
-                           password=_ac.get("password", ""), totp_secret=_ac.get("totp_secret", ""))
-            an.jwt = _ac.get("access_token", "")
-            res = await an.place_order(preview["symbol"], preview["symboltoken"], txn,
-                                       broker_qty, product=preview.get("product", "INTRADAY"),
-                                       order_type=("LIMIT" if _limit_px else "MARKET"),
-                                       price=(_limit_px or 0))
+        if broker == "fyers":
+            from core.services.execution_price import round_tick as _exec_round, classify_rejection as _rej_type
+            # Exact FRESH LTP, tick rounded. Koi buffer / stale cache / MARKET
+            # fail-open nahi - broker LIMIT ek hi current LTP par.
+            _px_i = _exec_round(float(_limit_px))
+            _send_time = _dtstamp.datetime.now(_IST).isoformat(timespec="seconds")
+            preview["signal_time"] = _signal_time
+            preview["quote_time"] = _quote_time or "-"
+            preview["broker_send_time"] = _send_time
+            preview["limit_price"] = _px_i
+            preview["order_type"] = "LIMIT"
+            preview["limit_source"] = _ltp_source
+            preview["execution_mode"] = "LIVE"
+            _lgv.getLogger(__name__).info(
+                "BROKER SEND mode=LIVE %s %s%s %s txn=%s order_type=LIMIT fetched_ltp=%.2f src=%s limit=%.2f signal=%s quote=%s send=%s",
+                symbol, strike, opt, exp_ymd, txn, _px_i, _ltp_source, _px_i,
+                _signal_time, _quote_time or "-", _send_time)
+            try:
+                res = await asyncio.wait_for(
+                    fy.place_order(preview["symbol"], txn, broker_qty,
+                                   order_type="LIMIT", price=_px_i, validity="IOC",
+                                   stop_loss=_tpsl_sl_off,
+                                   take_profit=_tpsl_tp_off),
+                    timeout=20.0)
+            except asyncio.TimeoutError:
+                _lgv.getLogger(__name__).error(
+                    "LIVE REJECT type=timeout mode=LIVE %s %s%s fetched_ltp=%.2f limit=%.2f",
+                    symbol, strike, opt, _px_i, _px_i)
+                return {"error": "Fyers order request timeout (20s) - broker/WAF slow; order book check karo, duplicate risk se auto-retry nahi",
+                        "preview": preview, "execution_mode": "LIVE",
+                        "rejection_type": "timeout", "rejection_price": _px_i,
+                        "fetched_ltp": _px_i, "requested_ltp": _requested_ltp,
+                        "ltp_source": _ltp_source}
             if not res.get("success"):
-                return {"error": f"Angel rejected order: {res.get('error')}",
-                        "preview": preview, "broker_response": res.get("data", {})}
+                _rerr = str(res.get("error") or res.get("data") or "")
+                _rtype = _rej_type(_rerr)
+                _lgv.getLogger(__name__).error(
+                    "LIVE REJECT type=%s mode=LIVE %s %s%s fetched_ltp=%.2f limit=%.2f reason=%s",
+                    _rtype, symbol, strike, opt, _px_i, _px_i, _rerr[:250])
+                _out = {"error": f"Fyers rejected order ({_rtype}): {_rerr}",
+                        "preview": preview, "broker_response": res.get("data", {}),
+                        "execution_mode": "LIVE", "rejection_type": _rtype,
+                        "rejection_price": _px_i, "fetched_ltp": _px_i,
+                        "requested_ltp": _requested_ltp, "ltp_source": _ltp_source}
+                if _rtype == "margin":
+                    _out["error"] = _note_margin_rejection(req.strategy_id, _rerr)
+                    _out["margin_shortfall"] = True
+                return _out
             order_id = str((res.get("data") or {}).get("order_id", ""))
+            _tpsl_native = bool((_tpsl_sl_off > 0 or _tpsl_tp_off > 0) and order_id)
             broker_ref = preview["symbol"]
-            # Angel/Bigul fill verify: orderbook me status + asli avg price.
-            _fill_px = None
-            for _i in range(5):
-                try:
-                    await asyncio.sleep(1.2)
-                    _ob = await an.order_book()
-                    _rows = ((_ob or {}).get("data") or {}).get("data") if isinstance(_ob, dict) else None
-                    if not _rows:
-                        continue
-                    _row = None
-                    for _r0 in _rows:
-                        if str(_r0.get("orderid") or _r0.get("orderId") or "") == order_id:
-                            _row = _r0
-                            break
-                    if not _row:
-                        continue
-                    _st = str(_row.get("orderstatus") or _row.get("orderStatus") or "").lower()
-                    try:
-                        _avg = float(_row.get("averageprice") or _row.get("averagePrice") or 0)
-                    except Exception:
-                        _avg = 0.0
-                    if _avg > 0:
-                        _fill_px = _round_tick(_avg)
-                    if _st in ("rejected", "cancelled", "failed"):
-                        return {"error": (f"{broker} order FAILED: "
-                                          f"{_row.get('text') or _row.get('statusmessage') or _st}. "
-                                          f"Open position record NAHI hua (broker verify fail)."),
-                                "preview": preview, "broker_response": _row}
-                    if _st in ("complete", "completed", "filled", "executed"):
-                        break
-                except Exception:
-                    continue
+            _order_attempts.append({"order_id": order_id, "limit_price": _px_i,
+                                    "order_type": "LIMIT", "fetched_ltp": _px_i,
+                                    "ltp_source": _ltp_source, "validity": "IOC"})
+            await _fy_persist()
+            if _quick:
+                _fill_px, _st, _row = None, "", None
+            else:
+                _fill_px, _st, _row = await _fy_fill_verify(order_id)
+            if _fy_is_reject(_st):
+                _rsn = str((_row or {}).get("statusMessage") or (_row or {}).get("message")
+                           or (_row or {}).get("remarks") or _st)
+                _rtype = _rej_type(_rsn)
+                _lgv.getLogger(__name__).error(
+                    "LIVE REJECT type=%s mode=LIVE %s %s%s fetched_ltp=%.2f limit=%.2f reason=%s",
+                    _rtype, symbol, strike, opt, _px_i, _px_i, _rsn[:250])
+                _out = {"error": (f"Fyers order FAILED/REJECTED ({_rtype}): {_rsn}. "
+                                  "Open position record NAHI hua (broker verify fail)."),
+                        "preview": preview, "broker_response": _row or {},
+                        "execution_mode": "LIVE", "rejection_type": _rtype,
+                        "rejection_price": _px_i, "fetched_ltp": _px_i,
+                        "requested_ltp": _requested_ltp, "ltp_source": _ltp_source}
+                if _rtype == "margin":
+                    _out["error"] = _note_margin_rejection(req.strategy_id, _rsn)
+                    _out["margin_shortfall"] = True
+                return _out
             if _fill_px:
                 preview["fill_price"] = _fill_px
         elif broker == "shoonya":
@@ -3004,34 +2774,10 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             if _lim_rec > 0:
                 adj = _round_tick(_lim_rec)
                 _price_source = "order-limit-fresh-ltp"
-            if adj <= 0 and not fast:
-                try:
-                    from core.services.contract_pricer import entry_price as _shared_entry
-                    _adj2, _src2 = _shared_entry(symbol, strike, opt, exp_ymd, side=txn, fresh=True)
-                    if _adj2 and float(_adj2) > 0:
-                        adj = _round_tick(float(_adj2))
-                        _price_source = _src2 or "shared-pricer"
-                except Exception:
-                    adj = 0.0
-            if adj <= 0 and not fast:
-                premium = None
-                try:
-                    premium = LiveMarketData().get_option_ltp(symbol, strike, opt, exp_ymd, fresh=True)
-                except Exception:
-                    premium = None
-                if not premium or float(premium) <= 0:
-                    try:
-                        premium = TradeModel().get_option_premium(symbol, opt, strike, exp_ymd)
-                    except Exception:
-                        premium = None
-                if not premium or float(premium) <= 0:
-                    spot = LiveMarketData().get_spot_price(symbol)
-                    if not spot or spot <= 0:
-                        return {"error": f"Live premium/spot nahi mila {symbol} {strike}{opt} - bina price ke live fill record nahi hoga"}
-                    premium = model_premium(spot, strike, 7, opt, symbol=symbol)
-                premium = TransactionCosts.apply_fill_slippage(float(premium), txn, is_live=True)
-                adj = _round_tick(float(premium))
-                _price_source = "model"
+            if adj <= 0:
+                # No model / stale price fallback: LIMIT hi fresh LTP tha,
+                # isliye entry wahi LIMIT (ya broker fill) honi chahiye.
+                _price_source = "pending-quote"
             if fast and adj <= 0:
                 # Order broker me gaya par quote slow tha - position record
                 # abhi bana do (price 0 = pending), tick se update hoga.
@@ -3079,7 +2825,12 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 "signal_time": _signal_time,
                 "quote_time": preview.get("quote_time") or "",
                 "broker_send_time": preview.get("broker_send_time") or "",
-                "limit_source": preview.get("limit_source") or ""}
+                "limit_source": preview.get("limit_source") or "",
+                "execution_mode": "LIVE",
+                "requested_ltp": _requested_ltp,
+                "fetched_ltp": float(preview.get("fetched_ltp") or 0) or None,
+                "actual_fill_price": float(preview.get("fill_price") or 0) or None,
+                "rejection_type": "", "rejection_price": None}
         # Dual-mode sync (user rule: Paper + Live dono ON = ek hi signal, EK HI
         # reference price): paper mirror ki ID bhi wapas bhejo UI comparison
         # ke liye - mirror entry price = live adj (same number).

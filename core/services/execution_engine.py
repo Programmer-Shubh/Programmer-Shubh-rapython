@@ -99,20 +99,31 @@ def execute(legs: List[Dict], symbol: str, mode: str = "PAPER", sl: float = 1500
             import asyncio as _aio
 
             _tpsl_holder = []
+            _fp_holder = []
 
             async def _place_safe():
-                # SAFETY GUARD (live, user fix): safe LIMIT-IOC price mila to
-                # MARKET KABHI nahi. Reference = SHARED contract LTP (wahi
-                # price jo paper trade dikhata hai = dual-mode sync), side-
-                # aware buffer, 0.05-tick rounded. Price na mile to fail-open
-                # MARKET (order entry block behtar nahi). httpx async client
-                # hi request karta hai (latency minimal).
-                _lp = 0.0
+                # ONE FRESH LTP (WS / direct Fyers quote) - koi cache/model/
+                # MARKET fail-open nahi. 429/timeout => ABORT cleanly.
+                import asyncio
+                import concurrent.futures as _cf
+                from core.services.execution_price import resolve_fresh_ltp
+                def _get_fp():
+                    return resolve_fresh_ltp(symbol, float(strike or 0), _opt_l, expiry)
                 try:
-                    from routes.broker import _broker_limit_price as _blp
-                    _lp = float(await _blp(symbol, _opt_l, float(strike or 0), expiry, _txn_l) or 0)
-                except Exception:
-                    _lp = 0.0
+                    asyncio.get_running_loop()
+                    _ex = _cf.ThreadPoolExecutor(max_workers=1)
+                    try:
+                        _fp = _ex.submit(_get_fp).result(timeout=8.0)
+                    finally:
+                        _ex.shutdown(wait=False, cancel_futures=True)
+                except RuntimeError:
+                    _fp = _get_fp()
+                if not _fp or _fp.ltp <= 0:
+                    return {"success": False, "data": {},
+                            "error": "Fresh LTP na mila (WS/quote 429/timeout) - webhook LIVE order ABORT",
+                            "rejection_type": "rate_limit", "execution_mode": "LIVE"}
+                _fp_holder.append(_fp)
+                _lp = _fp.ltp
                 # BROKER-side SL/TP (user rule: live order ke sath SL/TP lage):
                 # manual live order jaisa hi - absolute level (sltp_premium_
                 # level, paper wali hi math) -> Fyers OFFSET points me
@@ -137,19 +148,21 @@ def execute(legs: List[Dict], symbol: str, mode: str = "PAPER", sl: float = 1500
                         _sl_off = 0.0
                         _tp_off = 0.0
                 _tpsl_holder.append((_sl_off, _tp_off))
-                if _lp > 0:
-                    return await fy.place_order(fy_sym, _txn_l, qty, order_type="LIMIT",
-                                                price=max(0.05, round(_lp, 2)),
-                                                validity="IOC",
-                                                stop_loss=_sl_off, take_profit=_tp_off)
-                return await fy.place_order(fy_sym, _txn_l, qty, order_type="MARKET",
+                return await fy.place_order(fy_sym, _txn_l, qty, order_type="LIMIT",
+                                            price=_lp, validity="IOC",
                                             stop_loss=_sl_off, take_profit=_tp_off)
 
             res = _aio.run(_place_safe())
             if not res.get("success"):
-                return {"error": f"Fyers rejected order: {res.get('error')}"}
+                return {"error": f"Fyers rejected order ({res.get('rejection_type') or 'other'}): {res.get('error')}",
+                        "rejection_type": res.get("rejection_type") or "other",
+                        "execution_mode": "LIVE"}
             _so, _to = (_tpsl_holder[0] if _tpsl_holder else (0.0, 0.0))
-            return {"mode": "LIVE", "broker": "fyers", "symbol": fy_sym,
+            _fp0 = _fp_holder[0] if _fp_holder else None
+            return {"mode": "LIVE", "execution_mode": "LIVE", "broker": "fyers",
+                    "symbol": fy_sym, "fetched_ltp": (_fp0.ltp if _fp0 else 0),
+                    "ltp_source": (_fp0.source if _fp0 else "none"),
+                    "order_type": "LIMIT", "limit_price": (_fp0.ltp if _fp0 else 0),
                     "order_id": (res.get("data") or {}).get("order_id", ""),
                     "tpsl_attached": bool(_so > 0 or _to > 0),
                     "stop_loss_offset": _so, "take_profit_offset": _to}

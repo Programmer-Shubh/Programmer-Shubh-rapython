@@ -25,6 +25,8 @@ class TradeRequest(BaseModel):
     tp_unit: str = "rs"
     trade_type: str = "intraday"
     strategy_id: int = 0
+    # Single fresh LTP shared with LIVE leg of the same strategy signal.
+    execution_ltp: float = 0.0
 
 
 @router.get("/dates/{symbol}")
@@ -811,13 +813,31 @@ def place_trade(req: TradeRequest):
         # entry dono SAME pricer se price lete hain.
         _today = bool(req.date) and str(req.date)[:10] == _ist
         _px_source = ""
-        if _today or premium <= 0:
+        _fetched_ltp = 0.0
+        _quote_ts_p = 0.0
+        _requested_ltp = float(getattr(req, "execution_ltp", 0) or 0) or None
+        if _today:
+            # PAPER = LIVE ek hi FRESH LTP authority (WS tick / direct quote).
+            # Koi cached/stale price, DB close ya model premium nahi.
+            from core.services.execution_price import FreshPrice, signal_ltp
+            import time as _pt
+            _fp = (FreshPrice(_requested_ltp, "signal-ltp", _pt.time(),
+                              req.symbol, req.strike, req.option_type, req.expiry)
+                   if _requested_ltp and _requested_ltp > 0
+                   else signal_ltp(req.symbol, req.strike, req.option_type, req.expiry))
+            if _fp and _fp.ltp > 0:
+                premium = _fp.ltp
+                _fetched_ltp = _fp.ltp
+                _px_source = _fp.source
+                _quote_ts_p = _fp.ts
+            else:
+                return {"error": (f"{req.symbol} {int(float(req.strike))}{req.option_type} ka FRESH LTP "
+                                  "na mila (WS/quote unavailable ya 429) - PAPER trade ABORT; "
+                                  "stale/cached/model price par entry nahi hogi."),
+                        "execution_mode": "PAPER", "ltp_source": "none",
+                        "requested_ltp": _requested_ltp, "fetched_ltp": 0}
+        elif premium <= 0:
             try:
-                # SOURCE-AWARE pricer: 'broker-quote' (real) vs 'db-close' vs
-                # 'model' (guessed). Paper-BT delta ka asli reason yehi tha -
-                # entry MODEL price par khulti (market se 10-20% upar) aur
-                # exit REAL quote par bandhti -> har trade ko turant fake
-                # 'stoploss' mil jata tha.
                 from core.services.contract_pricer import get_contract_ltps as _gcl
                 _srcs = {}
                 _res = _gcl(req.symbol, [(req.strike, req.option_type)],
@@ -831,20 +851,6 @@ def place_trade(req: TradeRequest):
             except Exception:
                 premium = 0
                 _px_source = ""
-            if not (premium and premium > 0):
-                try:
-                    live_premium = live.get_option_ltp(req.symbol, req.strike, req.option_type,
-                                                      req.expiry, fresh=True)
-                except Exception:
-                    live_premium = 0
-                if live_premium and live_premium > 0:
-                    premium = float(live_premium)
-        # MODEL-priced entry BLOCK (aaj ka paper trade): exit real quote par
-        # hoti hai - model entry par trade khulne se fake loss book hota hai.
-        if _today and _px_source == "model":
-            return {"error": (f"{req.symbol} {int(float(req.strike))}{req.option_type} ka live quote "
-                              f"abhi nahi mila (source=model) - paper trade model price par nahi khulegi "
-                              f"(warna entry/exit ke alag price se fake P&L banta hai). Thodi der me try karo.")}
         # Past date + DB me bhi premium nahi -> live price mix nahi karenge
         if premium <= 0 and req.date and _ist and str(req.date)[:10] < _ist:
             return {"error": f"No {req.option_type} {req.strike} premium on {req.date} for {req.symbol} - pick a strike visible in that date's chain (live rate not applied to past dates)"}
@@ -1005,7 +1011,12 @@ def place_trade(req: TradeRequest):
         _resp = {"trade_id": trade_id, "entry_price": round(adj_premium, 2), "costs": costs,
                  "ltp": round(float(premium), 2),
                  "price_source": (_px_source or ("broker-quote" if premium else "model")),
-                 "expiry": req.expiry, "strike": req.strike}
+                 "expiry": req.expiry, "strike": req.strike,
+                 "execution_mode": "PAPER",
+                 "requested_ltp": _requested_ltp,
+                 "fetched_ltp": _fetched_ltp or round(float(premium), 2),
+                 "quote_time": _quote_ts_p,
+                 "actual_fill_price": round(adj_premium, 2)}
         try:
             _tqty = int(req.quantity or 1) * int(lot_size or 0)
             if str(req.transaction_type or "").upper() == "BUY":

@@ -50,6 +50,7 @@ class PlaceTradeRequest(BaseModel):
     symbol: str
     option_type: str
     strike: float
+    expiry: str = ""
     transaction_type: str
     quantity: int = 1
     entry_price: float
@@ -539,7 +540,19 @@ def place_trade(req: PlaceTradeRequest):
     existing = trade_model.db.fetch_one("SELECT id FROM paper_trades WHERE symbol=? AND strike_price=? AND option_type=? AND transaction_type=? AND status='open' LIMIT 1", [req.symbol, req.strike, req.option_type, req.transaction_type])
     if existing:
         return {"error": f"Duplicate open position exists for {req.symbol} {req.strike} {req.option_type} {req.transaction_type} (ID {existing['id']}) - close or delete existing first"}
-    adj_premium = TransactionCosts.apply_fill_slippage(req.entry_price, req.transaction_type, is_live=True)
+    # Manual PAPER entry bhi usi FRESH LTP par (exact, koi slippage/cached nahi).
+    from core.services.execution_price import signal_ltp
+    import time as _pt
+    _requested_ltp = float(req.entry_price or 0)
+    _fp = signal_ltp(req.symbol, req.strike, req.option_type,
+                     req.expiry or _pt.strftime("%Y-%m-%d"))
+    if not _fp or _fp.ltp <= 0:
+        return {"error": ("Fresh LTP na mila (WS/quote unavailable ya 429) - "
+                          "PAPER entry ABORT; stale/cached price par trade nahi khulegi."),
+                "execution_mode": "PAPER", "ltp_source": "none",
+                "requested_ltp": _requested_ltp, "fetched_ltp": 0}
+    adj_premium = _fp.ltp
+    _exec_src = _fp.source
     # Hard floor: ₹1-2 lottery tickets kabhi place nahi hote
     try:
         from utils.helpers import check_min_premium as _cmp2
@@ -571,7 +584,11 @@ def place_trade(req: PlaceTradeRequest):
         }, atomic_dedup=True)
     except ValueError as _de:
         return {"error": str(_de)[:200]}
-    return {"trade_id": tid, "entry_price": round(adj_premium, 2), "costs": costs}
+    return {"trade_id": tid, "entry_price": round(adj_premium, 2), "costs": costs,
+            "execution_mode": "PAPER", "requested_ltp": _requested_ltp,
+            "fetched_ltp": _fp.ltp, "ltp_source": _exec_src,
+            "actual_fill_price": round(adj_premium, 2),
+            "quote_time": _fp.ts}
 
 
 @router.post("/close")

@@ -1520,23 +1520,22 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                     strike = float(_op["strike_price"])
                     _live_expiry = str(_op.get("expiry_date") or "")[:10]
                     notes.append(f"{s.get('name')}: live strike aligned to open paper {int(strike)}{opt}")
-            # ---- ₹15 min premium guard (live + paper auto trades, user rule 28-10) ----
-            # ₹15 se neeche ka premium (far-OTM junk ₹1/₹0.5/₹2.31/₹5 type) auto
-            # trade me nahi lagega - na live, na paper. Yeh order placement ke
-            # pehle check hai taaki broker tak request hi na jaye.
+            # ---- SINGLE FRESH LTP for PAPER + LIVE of this signal ----
+            # Fresh WS/direct Fyers LTP only; 429/timeout => SKIP (abort), no
+            # cached/stale/model price ever reaches broker or paper.
+            from core.services.execution_price import signal_ltp
+            _sig_exp = _live_expiry or str(leg.get("expiry_date") or leg.get("expiry") or "")
+            _fp = signal_ltp(sym, float(strike or 0), opt, _sig_exp)
+            if not _fp or _fp.ltp <= 0:
+                notes.append(f"{s.get('name')}: FRESH LTP na mila (WS/quote unavailable ya 429) - {sym} {int(strike)}{opt} SKIP (stale price par order nahi)")
+                continue
+            _exec_ltp, _exec_src = _fp.ltp, _fp.source
             try:
                 from utils.helpers import check_min_premium as _cmp_auto
-                from core.services.contract_pricer import get_contract_ltp as _gcl_auto, resolve_expiry_hint as _reh_auto
-                # Saved leg.expiry_date (expired 2026-12-03) is snapped/rolled;
-                # empty + 'weekly' uses live weekly. Never trade expired contract.
-                _leg_exp = str(leg.get("expiry_date") or leg.get("expiry") or "weekly").strip()
-                _exp_auto = _reh_auto(sym, _leg_exp) or _leg_exp
-                _px_auto = float(_gcl_auto(sym, float(strike or 0), opt, _exp_auto, fresh=True) or 0)
-                if _px_auto > 0:
-                    _merr_auto = _cmp_auto(_px_auto, opt)
-                    if _merr_auto:
-                        notes.append(f"{s.get('name')}: {sym} {int(strike)}{opt} premium ₹{_px_auto:.2f} < ₹15 floor - SKIP")
-                        continue
+                _merr_auto = _cmp_auto(_exec_ltp, opt)
+                if _merr_auto:
+                    notes.append(f"{s.get('name')}: {sym} {int(strike)}{opt} premium ₹{_exec_ltp:.2f} < ₹15 floor - SKIP")
+                    continue
             except Exception:
                 pass
             # ---- LIVE leg (Live toggle ON + real broker) ----
@@ -1551,23 +1550,27 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                         strike=float(strike or 0), expiry=_live_expiry or str(leg.get("expiry_date") or leg.get("expiry") or ""),
                         stop_loss=sl, take_profit=tp, sl_unit=sl_u, tp_unit=tp_u,
                         trade_type="intraday",
-                        strategy_id=int(sid or 0), dry_run=False)
-                    # fast=1: strategy live orders bhi 27s+ Fyers quote chain
-                    # skip karte hain (Render 60s edge timeout / 502 se bachao).
-                    # Manual dashboard order ki tarah hi straight MARKET.
+                        strategy_id=int(sid or 0), dry_run=False,
+                        execution_ltp=_exec_ltp)
+                    # execution_ltp fresh hai -> place_live_order ko doosra
+                    # network quote nahi karna; LIMIT = exact fresh LTP.
                     _lres = _aio.run(place_live_order(_lreq, fast=1))
                     if isinstance(_lres, dict) and _lres.get("success"):
                         placed.append({
-                            "strategy": s.get("name"), "mode": "live",
+                            "strategy": s.get("name"), "mode": "LIVE",
                             "broker_order_id": _lres.get("broker_order_id", ""),
                             "trade_id": _lres.get("trade_id"),
                             "entry": _lres.get("entry_price"),
+                            "fetched_ltp": _exec_ltp, "ltp_source": _exec_src,
+                            "order_type": _lres.get("order_type") or "LIMIT",
                             "rolled_to": _lres.get("rolled_to", ""),
                             "strike_snapped": None})
                         _done = True
                         # BOTH ON: LIVE ke saath paper trade bhi - dono sankhya same.
                     else:
-                        notes.append(f"{s.get('name')}: LIVE fail ({str(_lres.get('error') or 'unknown')[:160]}) - paper par gayi")
+                        _lerr = _lres.get("error") or "unknown" if isinstance(_lres, dict) else str(_lres)[:160]
+                        _ltype = _lres.get("rejection_type") or "other" if isinstance(_lres, dict) else "other"
+                        notes.append(f"{s.get('name')}: LIVE REJECT ({_ltype}) @LTP ₹{_exec_ltp} [{_exec_src}]: {str(_lerr)[:140]} - paper par gayi")
                 except Exception as e:
                     notes.append(f"{s.get('name')}: LIVE crash ({str(e)[:160]}) - paper par gayi")
                 # yahan '_done' par continue NAHI: har signal par paper trade banti hai.
@@ -1590,7 +1593,8 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                 quantity=max(1, int(leg.get("lots") or 1)),
                 stop_loss=sl, take_profit=tp,
                 sl_unit=sl_u, tp_unit=tp_u,
-                trade_type="intraday", strategy_id=int(sid or 0))
+                trade_type="intraday", strategy_id=int(sid or 0),
+                execution_ltp=_exec_ltp)
             res = place_trade(req)
             if isinstance(res, dict) and res.get("trade_id"):
                 # Signal Time (UI Recent Trades me '—' aa raha tha): actual
@@ -1604,6 +1608,10 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                     _aad5 = _js5.loads((_arow5 or {}).get("auto_action") or "{}") or {}
                     if isinstance(_aad5, dict):
                         _aad5["signal_time"] = _stamp5
+                        _aad5["execution_mode"] = "PAPER"
+                        _aad5["fetched_ltp"] = _exec_ltp
+                        _aad5["ltp_source"] = _exec_src
+                        _aad5["requested_ltp"] = _exec_ltp
                         # PARITY FIX (25-11): signal entry price (backtest ke
                         # model premium se) store karo taaki SL/TP levels
                         # backtest se match hon. Live entry price alag ho
@@ -1618,9 +1626,11 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                                    [_js5.dumps(_aad5), res["trade_id"]])
                 except Exception:
                     pass
-                placed.append({"strategy": s.get("name"), "mode": "paper",
+                placed.append({"strategy": s.get("name"), "mode": "PAPER",
                                "trade_id": res["trade_id"],
                                "entry": res.get("entry_price"),
+                               "fetched_ltp": _exec_ltp, "ltp_source": _exec_src,
+                               "execution_mode": "PAPER",
                                "rolled_to": res.get("rolled_to", ""),
                                "strike_snapped": res.get("strike_snapped") or None})
             elif isinstance(res, dict) and res.get("error"):
