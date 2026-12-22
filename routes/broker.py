@@ -411,6 +411,7 @@ async def broker_orders():
                 "side": ("SELL" if int(r.get("side") or 1) == -1 else "BUY"),
                 "qty": r.get("qty"), "filled": r.get("filledQty"),
                 "limit_price": r.get("limitPrice"),
+                "ltp": r.get("lp"),
                 "avg_fill": r.get("averagePrice"),
                 "status": r.get("status"),
                 "message": r.get("statusMessage") or r.get("message") or "",
