@@ -3788,6 +3788,26 @@ class BacktestEngine:
             return ((_scan_deadline > 0 and _tlk.time() > _scan_deadline - 2.0)
                     or _scan_used >= _scan_cap)
 
+        if bool(getattr(self, "_live_signal_scan", False)) and not _scan_tired():
+            # INTRADAY SIGNAL SCAN = real FRESH LTP (WS tick) sabse pehle.
+            # Aaj ka bhavcopy EOD tak nahi aata aur pichle din ka DB close
+            # stale hota hai -> no_real_option_premium se koi auto signal nahi
+            # banta, paper alag aur broker orders alag reh jate the.
+            try:
+                from core.services.execution_price import resolve_fresh_ltp
+                from core.services.symbol_resolver import order_expiry as _oe
+                _exp_s = (str(anchor_exp or "")[:10]
+                          or str(_oe(self.bt_symbol, "weekly") or "")[:10])
+                _fp = resolve_fresh_ltp(
+                    self.bt_symbol, float(strike or 0),
+                    str(option_type or "").upper(), _exp_s, allow_direct=False)
+                if _fp and _fp.ltp > 0:
+                    val = _fp.ltp
+                    _hit("fresh_ltp")
+                    _memo[_mk] = val
+                    return val
+            except Exception:
+                pass
         if bool(getattr(self, "_live_signal_scan", False)):
             # SCAN FAST PATH SABSE PEHLE: ek SQL lookup. Lakehouse/chain/live
             # tiers per-contract seconds lete hain (12s budget) aur worker
