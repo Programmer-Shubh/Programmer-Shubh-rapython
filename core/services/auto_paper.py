@@ -1529,7 +1529,11 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
             if not _fp or _fp.ltp <= 0:
                 notes.append(f"{s.get('name')}: FRESH LTP na mila (WS/quote unavailable ya 429) - {sym} {int(strike)}{opt} SKIP (stale price par order nahi)")
                 continue
-            _exec_ltp, _exec_src = _fp.ltp, _fp.source
+            # Spread-aware marketable execution price: BUY=Ask(+tick),
+            # SELL=Bid(-tick); fallback LTP ± half-spread. Paper + LIVE dono
+            # ek hi price par.
+            _exec_ltp = _fp.execution_price(txn)
+            _exec_src = _fp.source
             try:
                 from utils.helpers import check_min_premium as _cmp_auto
                 _merr_auto = _cmp_auto(_exec_ltp, opt)
@@ -1562,7 +1566,9 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                             "trade_id": _lres.get("trade_id"),
                             "entry": _lres.get("entry_price"),
                             "fetched_ltp": _exec_ltp, "ltp_source": _exec_src,
-                            "order_type": _lres.get("order_type") or "LIMIT",
+                            "ltp": _fp.ltp, "bid": _fp.bid, "ask": _fp.ask,
+                            "spread": _fp.spread,
+                            "order_type": _lres.get("order_type") or "LTP",
                             "rolled_to": _lres.get("rolled_to", ""),
                             "strike_snapped": None})
                         _done = True
@@ -1611,6 +1617,10 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                         _aad5["execution_mode"] = "PAPER"
                         _aad5["fetched_ltp"] = _exec_ltp
                         _aad5["ltp_source"] = _exec_src
+                        _aad5["ltp"] = _fp.ltp
+                        _aad5["bid"] = _fp.bid
+                        _aad5["ask"] = _fp.ask
+                        _aad5["spread"] = _fp.spread
                         _aad5["requested_ltp"] = _exec_ltp
                         # PARITY FIX (25-11): signal entry price (backtest ke
                         # model premium se) store karo taaki SL/TP levels
@@ -1630,6 +1640,8 @@ def _execute_legs(s, legs, db, tm, today, force_paper=False,
                                "trade_id": res["trade_id"],
                                "entry": res.get("entry_price"),
                                "fetched_ltp": _exec_ltp, "ltp_source": _exec_src,
+                               "ltp": _fp.ltp, "bid": _fp.bid, "ask": _fp.ask,
+                               "spread": _fp.spread,
                                "execution_mode": "PAPER",
                                "rolled_to": res.get("rolled_to", ""),
                                "strike_snapped": res.get("strike_snapped") or None})

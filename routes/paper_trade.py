@@ -551,7 +551,7 @@ def place_trade(req: PlaceTradeRequest):
                           "PAPER entry ABORT; stale/cached price par trade nahi khulegi."),
                 "execution_mode": "PAPER", "ltp_source": "none",
                 "requested_ltp": _requested_ltp, "fetched_ltp": 0}
-    adj_premium = _fp.ltp
+    adj_premium = _fp.execution_price(req.transaction_type)
     _exec_src = _fp.source
     # Hard floor: ₹1-2 lottery tickets kabhi place nahi hote
     try:
@@ -587,6 +587,8 @@ def place_trade(req: PlaceTradeRequest):
     return {"trade_id": tid, "entry_price": round(adj_premium, 2), "costs": costs,
             "execution_mode": "PAPER", "requested_ltp": _requested_ltp,
             "fetched_ltp": _fp.ltp, "ltp_source": _exec_src,
+            "bid": _fp.bid, "ask": _fp.ask, "spread": _fp.spread,
+            "execution_price": round(adj_premium, 2),
             "actual_fill_price": round(adj_premium, 2),
             "quote_time": _fp.ts}
 

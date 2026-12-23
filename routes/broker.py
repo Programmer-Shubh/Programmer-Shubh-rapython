@@ -2511,7 +2511,10 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         from core.services.execution_price import (
             FreshPrice, signal_ltp, classify_rejection)
         _fresh = None
-        if float(getattr(req, "execution_ltp", 0) or 0) > 0:
+        _precomputed_exec = float(getattr(req, "execution_ltp", 0) or 0) > 0
+        if _precomputed_exec:
+            # Auto-paper ne ek hi spread-aware quote se execution price bheja
+            # hai - doosri buffer/half-spadd add mat karo.
             _fresh = FreshPrice(float(req.execution_ltp), "signal-ltp",
                                 _dtstamp.datetime.now(_IST).timestamp(),
                                 symbol, strike, opt, exp_ymd)
@@ -2520,7 +2523,10 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         _quote_time = ""
         if _fresh and _fresh.ltp > 0:
             _ltp_price = _fresh.ltp
-            _limit_px = _fresh.ltp
+            # Marketable LIMIT: BUY = Ask (+1 tick), SELL = Bid (-1 tick);
+            # Ask/Bid na mile to LTP ± half-spread (+1 tick).
+            _limit_px = (_fresh.ltp if _precomputed_exec
+                         else _fresh.execution_price(txn))
             _ltp_source = _fresh.source
             _quote_time = _dtstamp.datetime.now(_IST).isoformat(timespec="seconds")
         else:
@@ -2528,9 +2534,11 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
         _requested_ltp = float(getattr(req, "execution_ltp", 0) or 0) or None
         import logging as _lgv
         _lgv.getLogger(__name__).info(
-            "EXEC LTP mode=LIVE %s %s%s %s signal=%s quote=%s fetched_ltp=%s src=%s limit=%s",
+            "EXEC QUOTE mode=LIVE %s %s%s %s signal=%s quote=%s ltp=%.2f bid=%.2f ask=%.2f spread=%.2f src=%s exec_price=%.2f",
             symbol, strike, opt, exp_ymd, _signal_time, _quote_time or "-",
-            _ltp_price, _ltp_source, _limit_px or 0)
+            _ltp_price, (_fresh.bid if _fresh else 0),
+            (_fresh.ask if _fresh else 0), (_fresh.spread if _fresh else 0),
+            _ltp_source, _limit_px or 0)
         if not _limit_px and not req.dry_run:
             return {"error": ("Fresh LTP na mila (Fyers WS/quote unavailable ya 429) - "
                               "LIVE order ABORT; stale/cached price par order nahi bheja jayega."),
@@ -2544,7 +2552,10 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             preview["quote_time"] = _quote_time
             preview["signal_time"] = _signal_time
             preview["execution_mode"] = "LIVE"
-            preview["execution_style"] = "LTP (Limit @ exact fresh LTP)"
+            preview["execution_style"] = "Spread-aware marketable LIMIT (Ask/Bid)"
+            preview["bid"] = _fresh.bid
+            preview["ask"] = _fresh.ask
+            preview["spread"] = _fresh.spread
         if _limit_px:
             # User rule: broker me ORDER TYPE = MARKET (LTP execution). Fresh
             # LTP execution reference + paper/sl-tp reference hai, LIMIT price
@@ -2714,9 +2725,12 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
             preview["order_type"] = "LTP"
             preview["limit_source"] = _ltp_source
             preview["execution_mode"] = "LIVE"
+            preview["execution_style"] = "Spread-aware marketable LIMIT (Ask/Bid)"
             _lgv.getLogger(__name__).info(
-                "BROKER SEND mode=LIVE %s %s%s %s txn=%s order_type=LTP fetched_ltp=%.2f src=%s limit=%.2f signal=%s quote=%s send=%s",
-                symbol, strike, opt, exp_ymd, txn, _px_i, _ltp_source, _px_i,
+                "BROKER SEND mode=LIVE %s %s%s %s txn=%s order_type=LTP ltp=%.2f bid=%.2f ask=%.2f spread=%.2f src=%s exec_limit=%.2f signal=%s quote=%s send=%s",
+                symbol, strike, opt, exp_ymd, txn, _ltp_price,
+                float(preview.get("bid") or 0), float(preview.get("ask") or 0),
+                float(preview.get("spread") or 0), _ltp_source, _px_i,
                 _signal_time, _quote_time or "-", _send_time)
             try:
                 res = await asyncio.wait_for(
@@ -2730,7 +2744,11 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                     "LIVE REJECT type=timeout mode=LIVE %s %s%s fetched_ltp=%.2f limit=%.2f",
                     symbol, strike, opt, _px_i, _px_i)
                 return {"error": "Fyers order request timeout (20s) - broker/WAF slow; order book check karo, duplicate risk se auto-retry nahi",
-                        "preview": preview, "execution_mode": "LIVE", "order_type": "LTP", "limit_price": _px_i,
+                        "preview": preview, "execution_mode": "LIVE", "execution_style": "Spread-aware marketable LIMIT (Ask/Bid)",
+                        "order_type": "LTP", "limit_price": _px_i,
+                        "bid": float(preview.get("bid") or 0),
+                        "ask": float(preview.get("ask") or 0),
+                        "spread": float(preview.get("spread") or 0),
                         "rejection_type": "timeout", "rejection_price": _px_i,
                         "fetched_ltp": _px_i, "requested_ltp": _requested_ltp,
                         "ltp_source": _ltp_source}
@@ -2742,7 +2760,11 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                     _rtype, symbol, strike, opt, _px_i, _px_i, _rerr[:250])
                 _out = {"error": f"Fyers rejected order ({_rtype}): {_rerr}",
                         "preview": preview, "broker_response": res.get("data", {}),
-                        "execution_mode": "LIVE", "order_type": "LTP", "limit_price": _px_i,
+                        "execution_mode": "LIVE", "execution_style": "Spread-aware marketable LIMIT (Ask/Bid)",
+                        "order_type": "LTP", "limit_price": _px_i,
+                        "bid": float(preview.get("bid") or 0),
+                        "ask": float(preview.get("ask") or 0),
+                        "spread": float(preview.get("spread") or 0),
                         "rejection_type": _rtype,
                         "rejection_price": _px_i, "fetched_ltp": _px_i,
                         "requested_ltp": _requested_ltp, "ltp_source": _ltp_source}
@@ -2771,7 +2793,11 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 _out = {"error": (f"Fyers order FAILED/REJECTED ({_rtype}): {_rsn}. "
                                   "Open position record NAHI hua (broker verify fail)."),
                         "preview": preview, "broker_response": _row or {},
-                        "execution_mode": "LIVE", "order_type": "LTP", "limit_price": _px_i,
+                        "execution_mode": "LIVE", "execution_style": "Spread-aware marketable LIMIT (Ask/Bid)",
+                        "order_type": "LTP", "limit_price": _px_i,
+                        "bid": float(preview.get("bid") or 0),
+                        "ask": float(preview.get("ask") or 0),
+                        "spread": float(preview.get("spread") or 0),
                         "rejection_type": _rtype,
                         "rejection_price": _px_i, "fetched_ltp": _px_i,
                         "requested_ltp": _requested_ltp, "ltp_source": _ltp_source}
@@ -2867,7 +2893,10 @@ async def place_live_order(req: LiveOrderRequest, fast: int = 0):
                 "broker_send_time": preview.get("broker_send_time") or "",
                 "limit_source": preview.get("limit_source") or "",
                 "execution_mode": "LIVE",
-                "execution_style": "LTP (Limit @ exact fresh LTP)",
+                "execution_style": "Spread-aware marketable LIMIT (Ask/Bid)",
+                "bid": float(preview.get("bid") or 0),
+                "ask": float(preview.get("ask") or 0),
+                "spread": float(preview.get("spread") or 0),
                 "requested_ltp": _requested_ltp,
                 "fetched_ltp": float(preview.get("fetched_ltp") or 0) or None,
                 "actual_fill_price": float(preview.get("fill_price") or 0) or None,

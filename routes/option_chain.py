@@ -815,6 +815,7 @@ def place_trade(req: TradeRequest):
         _px_source = ""
         _fetched_ltp = 0.0
         _quote_ts_p = 0.0
+        _fp = None
         _requested_ltp = float(getattr(req, "execution_ltp", 0) or 0) or None
         if _today:
             # PAPER = LIVE ek hi FRESH LTP authority (WS tick / direct quote).
@@ -973,15 +974,17 @@ def place_trade(req: TradeRequest):
                 return {"error": _merr}
         except Exception:
             pass
-        # USER RULE (18-12): paper entry = EXACT LTP (koi slippage nahi).
-        # Live LIMIT bhi ab exact LTP par bheja jata hai (_broker_limit_price)
-        # - isliye paper aur live dono jagah EK HI price (LTP). Pehle paper
-        # entry = LTP + 0.5% slippage tha jo LTP se upar dikhta tha.
-        try:
-            from core.services.strategy_rulebook import round_tick as _rtick_p
-            adj_premium = _rtick_p(premium)   # exact LTP, tick-snapped
-        except Exception:
-            adj_premium = premium
+        # SPREAD-AWARE ENTRY (user rule): BUY = best Ask (+1 tick),
+        # SELL = best Bid (-1 tick), ya Ask/Bid na mile to LTP ± half-spread.
+        # Paper aur Live dono ek hi execution formula aur quote se price lete hain.
+        if _today and _fp and _fp.ltp > 0:
+            adj_premium = _fp.execution_price(req.transaction_type)
+        else:
+            try:
+                from core.services.strategy_rulebook import round_tick as _rtick_p
+                adj_premium = _rtick_p(premium)
+            except Exception:
+                adj_premium = premium
         lot_size = get_lot_size(req.symbol)
         costs = TransactionCosts.calculate(adj_premium * req.quantity * lot_size, req.transaction_type == "SELL", is_live=True)
         trade_model = TradeModel()
@@ -1015,6 +1018,10 @@ def place_trade(req: TradeRequest):
                  "execution_mode": "PAPER",
                  "requested_ltp": _requested_ltp,
                  "fetched_ltp": _fetched_ltp or round(float(premium), 2),
+                 "bid": (_fp.bid if _fp else 0.0),
+                 "ask": (_fp.ask if _fp else 0.0),
+                 "spread": (_fp.spread if _fp else 0.0),
+                 "execution_price": round(adj_premium, 2),
                  "quote_time": _quote_ts_p,
                  "actual_fill_price": round(adj_premium, 2)}
         try:

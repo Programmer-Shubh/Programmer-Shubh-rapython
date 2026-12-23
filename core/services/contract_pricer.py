@@ -28,6 +28,7 @@ _PRICE_CACHE = {}   # key -> (ts, ltp); 10s
 _PRICE_TTL = 10
 # Fyers Data Socket (WebSocket) se aaye REAL LTP - REST quote 429 se free.
 _WS_LTP = {}        # fyers_symbol -> (ts, ltp)
+_WS_QUOTE = {}      # fyers_symbol -> (ts, {ltp, bid, ask, depth})
 _WS_SYMBOL_MAP = {}  # fyers_symbol -> {(strike, OPT): expiry_ymd}
 _WS_TTL = 30       # 30s se purana WS tick stale maana jayega
 
@@ -41,6 +42,8 @@ def record_ws_ltp(fyers_symbol: str, ltp: float, ts=None):
         _ts = float(ts or _t.time())
         _fs = str(fyers_symbol)
         _WS_LTP[_fs] = (_ts, float(ltp))
+        _old = _WS_QUOTE.get(_fs) or (0, {})
+        _WS_QUOTE[_fs] = (_ts, {**(_old[1] or {}), "ltp": float(ltp)})
         import re as _re
         _m = _re.match(r"^[^:]+:([A-Z]+)", _fs)
         _sym = _m.group(1) if _m else ""
@@ -63,6 +66,40 @@ def ws_ltp_for(symbol: str, contracts, expiry_ymd="") -> dict:
             hit = _WS_LTP.get(fs)
             if hit and (now - float(hit[0])) < _WS_TTL and float(hit[1]) > 0:
                 out[(float(key[0]), str(key[1]).upper())] = float(hit[1])
+    except Exception:
+        pass
+    return out
+
+
+def record_ws_quote(fyers_symbol: str, quote: dict, ts=None):
+    """Full WS tick (ltp + bid/ask + depth) ko shared quote cache me likho."""
+    import time as _t
+    try:
+        if not fyers_symbol or not isinstance(quote, dict):
+            return
+        _ts = float(ts or _t.time())
+        ltp = float(quote.get("ltp") or 0)
+        _fs = str(fyers_symbol)
+        _WS_QUOTE[_fs] = (_ts, quote)
+        if ltp > 0:
+            record_ws_ltp(_fs, ltp, _ts)
+    except Exception:
+        pass
+
+
+def ws_quote_for(symbol: str, contracts, expiry_ymd="") -> dict:
+    """{(strike, OPT): {ltp,bid,ask,depth}} fresh WS quote (no network)."""
+    import time as _t
+    out = {}
+    try:
+        from core.services.symbol_resolver import _fyers_symbol as _fs
+        now = _t.time()
+        for key in (contracts or []):
+            fs = _fs(symbol, expiry_ymd, float(key[0]), str(key[1]).upper())
+            hit = _WS_QUOTE.get(fs)
+            if hit and (now - float(hit[0])) < _WS_TTL and float(
+                    (hit[1] or {}).get("ltp") or 0) > 0:
+                out[(float(key[0]), str(key[1]).upper())] = hit[1]
     except Exception:
         pass
     return out

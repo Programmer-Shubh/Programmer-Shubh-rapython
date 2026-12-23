@@ -226,6 +226,38 @@ def _levels(trade):
     return lv
 
 
+def _node_quote(node):
+    """Fyers quote/WS node se {ltp,bid,ask,depth,spread} - depth junk filter."""
+    q = {"ltp": _node_ltp(node), "bid": 0.0, "ask": 0.0, "depth": None, "spread": 0.0}
+    if not isinstance(node, dict) or q["ltp"] <= 0:
+        return q
+
+    def _num(keys):
+        for k in keys:
+            try:
+                v = float(node.get(k) or 0)
+                if v > 0:
+                    return v
+            except Exception:
+                pass
+        return 0.0
+
+    q["bid"] = _num(("bid", "bid_price", "bidPrice", "bestBid", "bprice"))
+    q["ask"] = _num(("ask", "ask_price", "askPrice", "bestAsk", "aprice"))
+    _d = node.get("depth") or {}
+    if isinstance(_d, dict):
+        q["depth"] = {"buy": _d.get("buy") or _d.get("bids") or [],
+                      "sell": _d.get("sell") or _d.get("asks") or []}
+    # Junk spread filter (wide/illiquid/crossed book -> top-of-book bhejna
+    # risky hai; execution_price LTP+half-spread fallback karega).
+    ltp = q["ltp"]
+    if q["bid"] > ltp * 1.05 or (q["ask"] > 0 and q["ask"] < ltp * 0.95):
+        q["bid"] = q["ask"] = 0.0
+    if q["ask"] > 0 and q["bid"] > 0 and q["ask"] >= q["bid"]:
+        q["spread"] = round(q["ask"] - q["bid"], 2)
+    return q
+
+
 def _node_ltp(node):
     """Latest usable LTP from one Fyers quote node (0.0 = stale/bad tick)."""
     if not isinstance(node, dict):
@@ -649,11 +681,11 @@ def _on_message(message):
             v = _node_ltp(m)
             if v <= 0:
                 continue
-            # Har WS tick -> shared price cache (paper entry + live LIMIT ek hi
-            # real tick par; REST quote 429 se independent).
+            # Har WS tick (ltp + bid/ask + depth) -> shared quote cache
+            # (paper + live spread-aware execution, REST quota se free).
             try:
-                from core.services.contract_pricer import record_ws_ltp
-                record_ws_ltp(sym, float(v))
+                from core.services.contract_pricer import record_ws_quote
+                record_ws_quote(sym, _node_quote(m))
             except Exception:
                 pass
             _WS["ticks"] = int(_WS.get("ticks") or 0) + 1

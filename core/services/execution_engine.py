@@ -123,7 +123,7 @@ def execute(legs: List[Dict], symbol: str, mode: str = "PAPER", sl: float = 1500
                             "error": "Fresh LTP na mila (WS/quote 429/timeout) - webhook LIVE order ABORT",
                             "rejection_type": "rate_limit", "execution_mode": "LIVE"}
                 _fp_holder.append(_fp)
-                _lp = _fp.ltp
+                _lp = _fp.execution_price(_txn_l)
                 # BROKER-side SL/TP (user rule: live order ke sath SL/TP lage):
                 # manual live order jaisa hi - absolute level (sltp_premium_
                 # level, paper wali hi math) -> Fyers OFFSET points me
@@ -161,8 +161,11 @@ def execute(legs: List[Dict], symbol: str, mode: str = "PAPER", sl: float = 1500
             _fp0 = _fp_holder[0] if _fp_holder else None
             return {"mode": "LIVE", "execution_mode": "LIVE", "broker": "fyers",
                     "symbol": fy_sym, "fetched_ltp": (_fp0.ltp if _fp0 else 0),
+                    "bid": (_fp0.bid if _fp0 else 0),
+                    "ask": (_fp0.ask if _fp0 else 0),
+                    "spread": (_fp0.spread if _fp0 else 0),
                     "ltp_source": (_fp0.source if _fp0 else "none"),
-                    "order_type": "LTP", "limit_price": (_fp0.ltp if _fp0 else 0),
+                    "order_type": "LTP", "limit_price": (_fp0.execution_price(_txn_l) if _fp0 else 0),
                     "order_id": (res.get("data") or {}).get("order_id", ""),
                     "tpsl_attached": bool(_so > 0 or _to > 0),
                     "stop_loss_offset": _so, "take_profit_offset": _to}
