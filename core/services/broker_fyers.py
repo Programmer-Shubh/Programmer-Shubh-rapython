@@ -170,8 +170,11 @@ class FyersV3:
         urls = [self.TOKEN_URL, "https://api.fyers.in/api/v3/validate-authcode", "https://api-t1.fyers.in/api/v3/validate-authcode"]
         last_body = {}
         modes = self._egress_modes()
+        import core.services.api_rate_limit as _rl_tok
         for mode, egress_kw in modes:
           for url in urls:
+            if not await asyncio.to_thread(_rl_tok.acquire, "transaction", 10.0):
+                return {"success": False, "data": {}, "error": "Token API rate-limit queue timeout"}
             try:
                 logger.info("Fyers token gen via %s %s", mode, url)
                 async with httpx.AsyncClient(timeout=30, **egress_kw) as client:
@@ -198,6 +201,8 @@ class FyersV3:
                 logger.error("Fyers token generation error %s: %s", url, exc)
                 last_body = {"error": str(exc)}
                 continue
+            finally:
+                _rl_tok.release("transaction")
         return {"success": False, "data": last_body, "error": str(last_body.get("message") or last_body.get("error") or last_body)[:300] or "Token generation failed"}
 
     async def refresh_access_token(self, pin: str = "") -> dict:
@@ -213,12 +218,19 @@ class FyersV3:
             payload["pin"] = pin
         modes = self._egress_modes()
         last_err = ""
+        import core.services.api_rate_limit as _rl_tok
         for mode, egress_kw in modes:
+            if not await asyncio.to_thread(_rl_tok.acquire, "transaction", 10.0):
+                return {"success": False, "data": {}, "error": "Token API rate-limit queue timeout"}
             try:
                 logger.info("Fyers token refresh via %s", mode)
                 async with httpx.AsyncClient(timeout=30, **egress_kw) as client:
                     resp = await client.post(self.REFRESH_URL, json=payload)
                 body = resp.json()
+                if resp.status_code == 429:
+                    _rl_tok.on_429("transaction", resp.headers.get("Retry-After"))
+                    return {"success": False, "data": body,
+                            "error": "Fyers 429 (Retry-After follow karo)"}
                 if resp.status_code == 200 and body.get("access_token"):
                     self.access_token = body["access_token"]
                     self.refresh_token = body.get("refresh_token", self.refresh_token)
@@ -254,6 +266,8 @@ class FyersV3:
                 logger.error("Fyers token refresh error [%s]: %s", mode, exc)
                 if mode == modes[-1][0]:
                     return {"success": False, "data": {}, "error": last_err}
+            finally:
+                _rl_tok.release("transaction")
         return {"success": False, "data": {}, "error": last_err or "Token refresh failed"}
 
     async def _request(
@@ -277,6 +291,9 @@ class FyersV3:
                     }
 
         url = f"{self.BASE_URL}{path}"
+        # PROACTIVE RATE LIMIT: sab Fyers REST calls controlled queue se.
+        import core.services.api_rate_limit as _rl
+        _rl_cat = _rl.category_for(method, path)
         # Fyers v3 auth header: {app_id}:{access_token}
         auth_val = f"{self.app_id}:{self.access_token}" if self.app_id else self.access_token
         headers = {
@@ -300,7 +317,16 @@ class FyersV3:
         _attempts = (2 if (_is_order and len(modes) > 1)
                      else 1 if _is_order else max(retries, len(modes)))
         for attempt in range(1, _attempts + 1):
+            _rl_held = False
             try:
+                # Queue me wait (per-sec / per-min / per-day + concurrency cap)
+                # BEFORE bhejne ke liye - 429 aane se pehle hi frequency kam.
+                _rl_ok = await asyncio.to_thread(_rl.acquire, _rl_cat, 12.0)
+                if not _rl_ok:
+                    return {"success": False, "data": {},
+                            "error": "Fyers API rate-limit queue timeout - request nahi bheja; Retry-After ke baad karo",
+                            "rejection_type": "rate_limit"}
+                _rl_held = True
                 mode, egress_kw = modes[min(attempt - 1, len(modes) - 1)]
                 logger.info("Fyers %s %s attempt=%d/%d via %s",
                             method, path, attempt, retries, mode)
@@ -326,32 +352,31 @@ class FyersV3:
                 # retry - sirf GET/quote (order ke liye 1 attempt, duplicate
                 # risk). Ye "407 Proxy Authentication Required" wala bug hai.
                 if resp.status_code in (407, 429):
-                    # IMPORTANT: 407/429 PROXY mode me = egress auth/limit
-                    # issue (30 min direct). 429 DIRECT mode me = FYERS ka
-                    # 5000-requests/day quota - yahan proxy ko disable mat
-                    # karo (usse koi fayda nahi, order phir bhi 429 hi degi).
-                    if mode == "egress-proxy":
+                    # 429 = FYERS rate limit -> Retry-After follow karo,
+                    # frequency half karo, NO immediate retry (queue se hi
+                    # agla request control hoga).
+                    _ra = resp.headers.get("Retry-After") or resp.headers.get("retry-after")
+                    _rl.on_429(_rl_cat, _ra)
+                    if resp.status_code == 407 and mode == "egress-proxy":
                         try:
                             from core.services.egress_proxy import mark_proxy_407
                             mark_proxy_407()   # 30 min direct mode (auto-recover)
                         except Exception:
                             pass
-                    _can_retry = (attempt < _attempts and
-                                  (not _is_order or not _order_407_retry))
-                    if _can_retry:
-                        if _is_order:
-                            _order_407_retry = True
-                        logger.warning("Fyers %s: %s %s, switching to %s",
-                                       path, mode, resp.status_code,
-                                       modes[min(attempt, len(modes)-1)][0])
-                        continue
-                    if mode == "egress-proxy":
-                        _err = "Proxy 407/429 (auth expire/limit) - direct mode 30 min, retry karo"
+                        _can_retry = (attempt < _attempts and
+                                      (not _is_order or not _order_407_retry))
+                        if _can_retry:
+                            if _is_order:
+                                _order_407_retry = True
+                            continue
+                        _err = "Proxy 407 (auth expire) - direct mode 30 min, retry karo"
                     else:
                         _bmsg = str(body.get("message") or body.get("error") or "")
-                        _err = ("Fyers 429 - Standard plan 5000 requests/day quota khatam. "
-                                + (_bmsg[:160] if _bmsg else "Quota reset/upgrade ke baad retry karo."))
-                    return {"success": False, "data": body, "error": _err}
+                        _err = ("Fyers 429 (Too Many Requests) - rate limit hit; "
+                                "Retry-After follow karke queue se retry hoga. "
+                                + _bmsg[:140])
+                    return {"success": False, "data": body, "error": _err,
+                            "rejection_type": "rate_limit", "retry_after": _ra}
 
                 if resp.status_code == 401:
                     logger.warning("Fyers token expired or invalid")
@@ -438,6 +463,9 @@ class FyersV3:
                     await asyncio.sleep(2 ** attempt)
                     continue
                 return {"success": False, "data": {}, "error": str(exc)}
+            finally:
+                if _rl_held:
+                    _rl.release(_rl_cat)
 
         return {"success": False, "data": {}, "error": "Max retries exceeded"}
 

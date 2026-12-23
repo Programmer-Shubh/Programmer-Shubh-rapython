@@ -485,6 +485,11 @@ def _fyers_get(path: str, app_id: str, token: str, timeout: int = 3,
     # short latch safe hai aur 5000/day quota ko burst se bachata hai.
     if quota_guard and _tq.time() < _FYERS_429_UNTIL:
         return {}
+    # Central proactive rate-limit queue (per-sec/per-min/per-day + concurrency)
+    import core.services.api_rate_limit as _rl
+    _rl_cat = _rl.category_for("GET", path)
+    if not _rl.acquire(_rl_cat, timeout=6.0):
+        return {}
     try:
         import requests
         url = f"https://api-t1.fyers.in{path}"
@@ -516,16 +521,21 @@ def _fyers_get(path: str, app_id: str, token: str, timeout: int = 3,
             except Exception:
                 pass
         if getattr(r, "status_code", 0) == 429:
-            # Direct bhi 429 = quota/WAF. 5 min tak REST quote/chain band;
-            # WS ticks aur signal-ltp parity chalte rahenge.
+            # Direct bhi 429 = quota/WAF: Retry-After follow + frequency half,
+            # 5 min REST breaker. WS ticks aur signal parity chalte rahenge.
+            _ra = getattr(r, "headers", {}).get("Retry-After") or getattr(
+                r, "headers", {}).get("retry-after")
+            _rl.on_429(_rl_cat, _ra)
             if quota_guard:
-                _FYERS_429_UNTIL = _tq.time() + 300
+                _FYERS_429_UNTIL = _tq.time() + max(300.0, float(_ra or 0))
             return {}
         if getattr(r, "status_code", 0) != 200:
             return {}
         body = r.json() or {}
     except Exception:
         return {}
+    finally:
+        _rl.release(_rl_cat)
     if not isinstance(body, dict):
         return {}
     s = str(body.get("s") or "").strip().lower()

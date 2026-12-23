@@ -477,6 +477,11 @@ def version():
                             "tick_stream": _fe.ws_status()}
     except Exception as _e:
         out["fast_exit"] = {"started": False, "error": str(_e)[:120]}
+    try:
+        from core.services import api_rate_limit as _rl
+        out["api_rate_limit"] = _rl.stats()
+    except Exception:
+        pass
     return out
 
 
